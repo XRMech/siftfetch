@@ -36,7 +36,42 @@ def test_tools_are_registered():
     names = {t.name for t in anyio.run(server.mcp.list_tools)}
     assert names == {"fetch_url", "fetch_page_views", "fetch_page_images", "navigate_page",
                      "search_web", "fetch_and_save", "download_to_staging",
-                     "list_sessions", "get_substitute", "policy_status"}
+                     "list_sessions", "get_substitute", "policy_status",
+                     "scan_text", "scan_document"}
+
+
+# Registered tools the hook deliberately still value-checks, with the reason.
+# Moving one into hook._GUARDED_MCP_TOOLS removes a check: owner decision.
+_HOOK_FIRST = "hook value-checks the input before the server runs (tests/test_mcp_fetch_views.py)"
+HOOK_CHECKED_SERVER_TOOLS: dict[str, str] = {
+    "mcp__siftfetch__fetch_page_views": _HOOK_FIRST,
+    "mcp__siftfetch__fetch_page_images": _HOOK_FIRST,
+    "mcp__siftfetch__navigate_page": _HOOK_FIRST,
+}
+
+
+def test_hook_guarded_tool_list_matches_server_registry():
+    from siftfetch import hook
+    registered = {"mcp__siftfetch__" + t.name for t in anyio.run(server.mcp.list_tools)}
+    unclassified = registered - hook._GUARDED_MCP_TOOLS - set(HOOK_CHECKED_SERVER_TOOLS)
+    assert not unclassified, f"classify new server tools for the hook: {sorted(unclassified)}"
+    assert hook._GUARDED_MCP_TOOLS <= registered, sorted(hook._GUARDED_MCP_TOOLS - registered)
+    assert not hook._GUARDED_MCP_TOOLS & set(HOOK_CHECKED_SERVER_TOOLS)
+    assert set(HOOK_CHECKED_SERVER_TOOLS) <= registered
+    for tool in registered:
+        assert hook._family(tool, {}) == ("mcp" if tool in HOOK_CHECKED_SERVER_TOOLS else None)
+
+
+def test_server_declares_routing_instructions():
+    text = server.mcp.instructions
+    assert text and text == server.INSTRUCTIONS
+    # Codex keeps the first 512 characters of server instructions.
+    assert len(text) <= 512
+    for name in ("search_web", "fetch_url", "fetch_and_save", "download_to_staging"):
+        assert name in text
+    assert "untrusted" in text and "evidence" in text
+    options = server.mcp._lowlevel_server.create_initialization_options()
+    assert options.instructions == text
 
 
 def test_clean_page_is_saved_and_recorded(data, monkeypatch):
@@ -263,12 +298,12 @@ def test_download_deadline_and_policy_denials(monkeypatch):
         assert error.value.decision is decision
 
 
-def test_tools_import_without_the_mcp_sdk():
+def test_tools_import_without_the_mcp_sdk(child_env):
     # Other projects pin their own MCP version; the library must not need one.
     import subprocess, sys
     code = ("import sys; sys.modules['mcp'] = None; "
             "import siftfetch.tools as t; print(t.fetch_url_sync.__name__)")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", code], env=child_env(), capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "fetch_url_sync"
 

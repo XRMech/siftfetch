@@ -3,7 +3,6 @@ import copy
 import hashlib
 import json
 from pathlib import Path
-import shlex
 import re
 
 from siftfetch import egress_policy as policy
@@ -76,13 +75,11 @@ def edits(before, after, prefix=()):
     result, containers = [], []
     for key, new in after.items():
         path = prefix + (key,)
-        if not prefix and key not in ('hooks', 'permissions', 'mcpServers', 'mcp_servers', 'web_search', 'shell_environment_policy'):
+        if not prefix and key not in ('hooks', 'permissions', 'mcpServers', 'mcp_servers', 'web_search'):
             continue
         if prefix == ('permissions',) and key != 'deny':
             continue
         if prefix == ('hooks',) and key not in ('PreToolUse', 'PostToolUse'):
-            continue
-        if prefix == ('shell_environment_policy',) and key != 'ignore_default_excludes':
             continue
         if prefix in (('mcpServers',), ('mcp_servers',)) and key != 'siftfetch':
             continue
@@ -99,7 +96,7 @@ def edits(before, after, prefix=()):
                                'owned': value not in (old or []), 'prior': None})
             if key not in before:
                 containers.append(list(path))
-        elif key == 'siftfetch' or path in (('web_search',), ('shell_environment_policy', 'ignore_default_excludes')):
+        elif key == 'siftfetch' or path == ('web_search',):
             result.append({'path': list(path), 'kind': 'object' if isinstance(new, dict) else 'scalar',
                            'installed': digest(new), 'owned': old != new,
                            'prior': old if not isinstance(new, dict) else None})
@@ -185,12 +182,12 @@ def revert(document, record, *, hooks):
 
 
 def uninstall_plan(client=None, scope='user', *, home=None, project=None):
-    from siftfetch.cli import _targets, _read_settings
+    from siftfetch.cli import _owned_targets, _read_settings
     data = load()
     if any(tx['state'] == 'pending' for tx in data['transactions']):
         raise ValueError('interrupted journal; no replay; owner review required')
     targets = {str(path.absolute()) for selected in ([client] if client else ['claude', 'codex'])
-               for path in _targets(selected, scope, home, project)}
+               for path in _owned_targets(selected, scope, home, project)}
     if any(Path(path).is_relative_to(policy.policy_dir().absolute()) for path in targets):
         raise ValueError('client settings cannot be inside the protected policy folder')
     documents, raw, changes, conflicts, backups = {}, {}, [], [], []
@@ -227,46 +224,40 @@ def uninstall_plan(client=None, scope='user', *, home=None, project=None):
 
 def legacy_plan(client=None, scope='user', *, home=None, project=None):
     """Recognizable registrations only; native denies/scalars have no proven ownership."""
-    from siftfetch.cli import _targets, _read_settings, _module_interpreter
+    from siftfetch.cli import _owned_targets, _read_settings
     changes, conflicts = [], []
     state = {}
     for selected in ([client] if client else ['claude', 'codex']):
-        for path in _targets(selected, scope, home, project):
+        for path in _owned_targets(selected, scope, home, project):
             original = _read_settings(path)
             state[path] = (original, path.read_bytes() if path.exists() else None)
-            if original.get('permissions', {}).get('deny') or 'web_search' in original or 'shell_environment_policy' in original:
+            # shell_environment_policy is owner-managed, so it is no conflict.
+            if original.get('permissions', {}).get('deny') or 'web_search' in original:
                 conflicts.append('legacy denies/scalars: ownership unknown; retained')
     for hooks in (False, True):
         for path, (original, raw) in list(state.items()):
             after = copy.deepcopy(original)
             if hooks:
-                for event, groups in after.get('hooks', {}).items():
+                from siftfetch.client_entries import runs_hook, runs_server
+                hooks_table = after.get('hooks', {})
+                for event, groups in (hooks_table.items() if isinstance(hooks_table, dict) else ()):
                     if not isinstance(groups, list):
-                        raise ValueError('malformed legacy hooks')
+                        continue  # Another tool's setting under hooks; never SiftFetch's.
                     retained = []
                     for group in groups:
                         if not isinstance(group, dict) or not isinstance(group.get('hooks'), list):
                             retained.append(group)
                             continue
-                        handlers = []
-                        for handler in group['hooks']:
-                            recognized = False
-                            if isinstance(handler, dict) and handler.get('type') == 'command':
-                                try:
-                                    tokens = [t.strip('"\'') for t in shlex.split(handler.get('command', ''), posix=False)]
-                                    recognized = _module_interpreter(tokens, 'siftfetch.hook') is not None
-                                except ValueError:
-                                    pass
-                            if not recognized:
-                                handlers.append(handler)
+                        # Any form a version wrote: module with any options, or the siftfetch-hook launcher.
+                        handlers = [handler for handler in group['hooks'] if not runs_hook(handler)]
                         if handlers or not group['hooks']:
                             retained.append({**group, 'hooks': handlers})
                     after['hooks'][event] = retained
             else:
+                from siftfetch.client_entries import runs_server
                 for key in ('mcpServers', 'mcp_servers'):
-                    entry = after.get(key, {}).get('siftfetch')
-                    if isinstance(entry, dict) and _module_interpreter(
-                            [entry.get('command'), *entry.get('args', [])], 'siftfetch.server'):
+                    entry = after.get(key, {}).get('siftfetch') if isinstance(after.get(key), dict) else None
+                    if runs_server(entry):
                         del after[key]['siftfetch']
                         if not after[key]:
                             del after[key]

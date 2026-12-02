@@ -99,7 +99,7 @@ def test_failure_register_never_retains_source_path(configure):
     assert b"unretained" not in (saving.data_dir() / "site-cases.sqlite3").read_bytes()
 
 
-def test_evidence_dedup_history_filter_and_classification(configure, monkeypatch):
+def test_evidence_dedup_history_filter_and_classification(configure, monkeypatch, child_env):
     class Clock(datetime):
         day_of_month = 2
 
@@ -137,7 +137,7 @@ def test_evidence_dedup_history_filter_and_classification(configure, monkeypatch
     assert next(r for r in filtered if r["pattern_id"] == "override:1")["review_status"] == "false_positive"
     assert not site_cases.review_evidence(since="2026-11-19") and not site_cases.review_evidence(site="other.com")
     export = subprocess.run([sys.executable, "-m", "siftfetch.site_cases", "evidence", "--site", "example.co.uk"],
-                            capture_output=True, check=True, timeout=30)
+                            env=child_env(), capture_output=True, check=True, timeout=30)
     assert json.loads(export.stdout) == rows
 
 
@@ -162,21 +162,21 @@ def test_unsafe_excerpt_omitted_from_disk_and_manual_report(configure, sensitive
         assert value.encode() not in raw
 
 
-def test_trends_cli_distinguishes_available_text_from_metadata_only(configure):
+def test_trends_cli_distinguishes_available_text_from_metadata_only(configure, child_env):
     configure(case_study_sites="on")
     assert site_cases.record_detection(URL, scan())
     withheld = scan()
     withheld.detections[0]["text"] = "sensitivefixture"
     assert site_cases.record_detection(URL, withheld)
     command = [sys.executable, "-m", "siftfetch.case_trends", "--site", "example.co.uk"]
-    result = subprocess.run(command, check=True, capture_output=True, timeout=30)
+    result = subprocess.run(command, env=child_env(), check=True, capture_output=True, timeout=30)
     row, = json.loads(result.stdout)
     assert row["observation_events"] == row["unique_evidence_records"] == 2
     assert row["excerpt_observations"] == row["observations_without_excerpt"] == 1
     assert b"sensitivefixture" not in result.stdout
 
 
-def test_manual_reports_are_ungraded_and_safe_for_json(configure):
+def test_manual_reports_are_ungraded_and_safe_for_json(configure, child_env):
     configure(case_study_sites="on")
     kwargs = {"url": "https://example.com/docs", "captured_at": "2026-11-18T00:00:00Z"}
     assert site_cases.record_reported_candidate(excerpt="Review <b>this</b> excerpt.", **kwargs)
@@ -185,8 +185,8 @@ def test_manual_reports_are_ungraded_and_safe_for_json(configure):
     assert row["review_status"] == "unreviewed" and row["category"] == "reported"
     event, = row["history"]
     assert event["origin"] == "manual" and event["risk"] is None and event["revision"] is None
-    exported = subprocess.run([sys.executable, "-m", "siftfetch.site_cases", "evidence"], check=True,
-                              capture_output=True, timeout=30).stdout
+    exported = subprocess.run([sys.executable, "-m", "siftfetch.site_cases", "evidence"], env=child_env(),
+                              check=True, capture_output=True, timeout=30).stdout
     assert b"<b>" not in exported and json.loads(exported)[0]["excerpt"] == "Review <b>this</b> excerpt."
 
 
@@ -232,7 +232,7 @@ def test_icann_wildcard_and_exception(configure, host, site):
     assert row["site"] == site
 
 
-def test_history_survives_disablement_and_restart(configure, monkeypatch):
+def test_history_survives_disablement_and_restart(configure, monkeypatch, child_env):
     class Clock(datetime):
         day_of_month = 1
 
@@ -254,7 +254,7 @@ def test_history_survives_disablement_and_restart(configure, monkeypatch):
     assert (row["first_seen"], row["last_seen"], row["observations"]) == ("2026-11-01", "2026-11-18", 2)
     assert site_cases.review("failure", "2026-11-19") == []
     result = subprocess.run([sys.executable, "-m", "siftfetch.site_cases", "failure", "--since", "2026-11-18"],
-                            check=True, capture_output=True, timeout=30)
+                            env=child_env(), check=True, capture_output=True, timeout=30)
     recent, = json.loads(result.stdout)
     assert recent["observations"] == 1 and recent["first_seen"] == recent["last_seen"] == "2026-11-18"
     assert site_cases.review("failure") == [row]
@@ -290,12 +290,12 @@ def test_hardlink_refused(configure, tmp_path):
     assert outside.read_bytes() == b"unchanged"
 
 
-def test_concurrent_process_writers(configure):
+def test_concurrent_process_writers(configure, child_env):
     configure(failed_sites="on")
     code = ("from siftfetch.site_cases import record_failure\n"
             "for _ in range(12):\n"
             "    assert record_failure('https://example.co.uk/page', 'thin_page')\n")
-    workers = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+    workers = [subprocess.Popen([sys.executable, "-c", code], env=child_env(), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE) for _ in range(3)]
     for proc in workers:
         stdout, stderr = proc.communicate(timeout=30)
@@ -304,12 +304,12 @@ def test_concurrent_process_writers(configure):
     assert row["observations"] == 36
 
 
-def test_concurrent_evidence_writers_share_excerpt_and_keep_events(configure):
+def test_concurrent_evidence_writers_share_excerpt_and_keep_events(configure, child_env):
     configure(case_study_sites="on")
     code = ("from siftfetch.site_cases import record_reported_candidate\n"
             "for _ in range(8):\n"
             "    assert record_reported_candidate(url='https://example.org/docs', excerpt='Synthetic direction', captured_at=None)\n")
-    workers = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+    workers = [subprocess.Popen([sys.executable, "-c", code], env=child_env(), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE) for _ in range(3)]
     for proc in workers:
         stdout, stderr = proc.communicate(timeout=30)

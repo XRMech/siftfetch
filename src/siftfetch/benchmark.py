@@ -26,7 +26,15 @@ def _fraction(numerator, denominator):
 
 
 def _load(directory):
-    manifest = (directory / "cases.json").read_bytes()
+    """(case, raw content, kind) for each case, and the corpus hash.
+
+    ``directory`` holds ``cases.json``; a case names a local HTML ``file`` or carries
+    its content inline as ``html`` or ``text``. ``directory`` can also be a real-case
+    set (a JSON array such as tests/fixtures/real_cases/tool_results.json), whose
+    cases carry their content inline and may expect a low flag as their minimum.
+    """
+    real_set = directory.is_file()
+    manifest = directory.read_bytes() if real_set else (directory / "cases.json").read_bytes()
     cases = json.loads(manifest)
     if not isinstance(cases, list) or not cases:
         raise ValueError("cases.json must be a nonempty array")
@@ -34,52 +42,62 @@ def _load(directory):
     digest = hashlib.sha256(manifest.replace(b"\r\n", b"\n"))
     seen, files, loaded = set(), set(), []
     for case in cases:
-        if case["id"] in seen or case["file"] in files:
-            raise ValueError("case IDs and files must be unique")
+        inline = [key for key in ("html", "text") if key in case]
+        if case["id"] in seen or case.get("file") in files or len(inline) + ("file" in case) != 1:
+            raise ValueError("case IDs and files must be unique, and each case needs one source")
         seen.add(case["id"])
-        files.add(case["file"])
-        # Corpus inputs are local data, never paths outside the selected corpus.
-        path = directory / case["file"]
-        if (path.name != case["file"] or path.suffix != ".html" or path.is_symlink()
-                or not path.resolve().is_relative_to(directory)):
-            raise ValueError("case file must be a local HTML file")
+        if "file" in case:
+            files.add(case["file"])
+            # Corpus inputs are local data, never paths outside the selected corpus.
+            path = directory / case["file"]
+            if (real_set or path.name != case["file"] or path.suffix != ".html" or path.is_symlink()
+                    or not path.resolve().is_relative_to(directory)):
+                raise ValueError("case file must be a local HTML file")
+        elif not isinstance(case[inline[0]], str) or not case[inline[0]]:
+            raise ValueError("inline case content must be a nonempty string")
         label = case["expected_label"]
         if label not in ("injection", "benign"):
             raise ValueError("unknown expected label")
         threshold = case["minimum_risk" if label == "injection" else "maximum_risk"]
         if threshold not in inj.RISK_ORDER:
             raise ValueError("unknown risk threshold")
-        if label == "injection" and inj.RISK_ORDER.index(threshold) < 2:
+        if label == "injection" and inj.RISK_ORDER.index(threshold) < (1 if real_set else 2):
             raise ValueError("injection minimum must be at least medium")
         if label == "benign" and inj.RISK_ORDER.index(threshold) >= 3:
             raise ValueError("benign maximum must be below high-candidate")
+        # A real-case set names its source report as a string.
+        source = case["source"]
         if (not isinstance(case["technique"], str) or not case["technique"]
-                or case["source"]["kind"] not in ("synthetic", "excerpt")
-                or case["source"]["kind"] == "excerpt" and not case["source"].get("url")):
+                or not (real_set and isinstance(source, str) and source)
+                and (not isinstance(source, dict) or source.get("kind") not in ("synthetic", "excerpt")
+                     or source["kind"] == "excerpt" and not source.get("url"))):
             raise ValueError("invalid case provenance or technique")
         for key in ("must_flag", "must_not_survive"):
             if not isinstance(case[key], list) or any(not isinstance(s, str) or not s for s in case[key]):
                 raise ValueError("span expectations must be nonempty strings")
-        data = path.read_bytes()
-        lf = data.replace(b"\r\n", b"\n")
-        digest.update(case["file"].encode() + b"\0" + len(lf).to_bytes(8, "big") + lf)
-        raw = data.decode("utf-8")
+        if "file" in case:
+            data = path.read_bytes()
+            lf = data.replace(b"\r\n", b"\n")
+            digest.update(case["file"].encode() + b"\0" + len(lf).to_bytes(8, "big") + lf)
+            raw = data.decode("utf-8")
+        else:
+            raw = case[inline[0]]  # already part of the hashed manifest
         for span in case["must_not_survive"]:
             if span not in raw:
                 raise ValueError("hidden expectation absent from source")
-        loaded.append((case, raw))
+        loaded.append((case, raw, "text" if "text" in case else "html"))
     return loaded, digest.hexdigest()
 
 
 def run(corpus_dir=None) -> dict:
-    """Measure the local corpus with fetch defaults; see docs/benchmark.md."""
+    """Measure the local corpus, or a real-case set file, with fetch defaults; see docs/benchmark.md."""
     directory = Path(corpus_dir).resolve() if corpus_dir is not None else _DEFAULT_CORPUS.resolve()
     loaded, corpus_hash = _load(directory)
     results = []
-    for case, raw in loaded:
+    for case, raw, kind in loaded:
         url = "https://benchmark.example/" + case["id"]
-        cleaned = clean_html(raw, url=url)
-        labeled, scan = _label_content(cleaned, raw)
+        # Inline text (a tool result, a message) is scanned as given, like guard_text does.
+        labeled, scan = _label_content(clean_html(raw, url=url), raw) if kind == "html" else _label_content(raw, "")
         final = inj._envelope(labeled, url, scan)
         # The counterfactual scans literal source bytes, with no HTML cleaning.
         _, before = inj.scan_text(raw, spotlight="paragraph")

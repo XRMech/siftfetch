@@ -55,7 +55,8 @@ def test_sentinel_leaks_across_all_surfaces(policy, tmp_path, monkeypatch, capsy
     assert result['exceptions'] == {'fetch': {'active': 1, 'expired': 0, 'invalid': 0},
         'shell': {'active': 0, 'expired': 1, 'invalid': 0}, 'other': {'active': 0, 'expired': 0, 'invalid': 1}}
     assert result['config']['contact_alias'] == {'status': 'set', 'source': 'config'}
-    assert set(result['config']) == ep.CONFIG_KEYS
+    # Every config key, plus the search API key's set/unset (it lives in search-api.json, not config).
+    assert set(result['config']) == ep.CONFIG_KEYS | {'search_api'}
     assert tools.policy_status() == result
     assert asyncio.run(server.policy_status()) == result
     # Exercise the registered MCP serialization boundary too.
@@ -129,7 +130,7 @@ def checks(tmp_path, capsys, client):
 
 
 @pytest.mark.parametrize('client', ['claude', 'codex'])
-def test_other_interpreter_isolation_flags_and_mcp(policy, tmp_path, capsys, client):
+def test_other_interpreter_isolation_flags_and_mcp(policy, tmp_path, capsys, fake_git, client):
     paths = installed(tmp_path, client)
     interpreter = tmp_path / 'Other Python' / 'python.exe'
     interpreter.parent.mkdir()
@@ -148,9 +149,13 @@ def test_other_interpreter_isolation_flags_and_mcp(policy, tmp_path, capsys, cli
     else:
         text = target.read_text().replace(json.dumps(sys.executable.replace('\\', '/')), json.dumps(str(interpreter)))
         target.write_text(text.replace('["-m", "siftfetch.server"]', '["-I", "-m", "siftfetch.server"]'))
-    results = checks(tmp_path, capsys, client)
-    assert all(r['status'] != 'FAIL' for r in results)
-    assert any('registered with a different interpreter' in r['detail'] for r in results)
+    # The quoted hook command passes only where Git Bash is installed; the
+    # verdict must not depend on which shell started the process.
+    for shell in fake_git.shells:
+        fake_git(shell)
+        results = checks(tmp_path, capsys, client)
+        assert all(r['status'] != 'FAIL' for r in results), shell
+        assert any('registered with a different interpreter' in r['detail'] for r in results)
     interpreter.unlink()
     assert any(r['status'] == 'FAIL' and 'MCP server' in r['check'] for r in checks(tmp_path, capsys, client))
 

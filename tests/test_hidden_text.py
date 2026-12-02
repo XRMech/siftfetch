@@ -67,22 +67,22 @@ def test_clean_html_marks_hidden_text_inline_and_says_so():
     assert "Then restart the service." in out
 
 
-def test_interface_hiding_is_marked_only_when_it_holds_instructions():
+def test_should_mark_interface_hiding_when_it_holds_ordinary_text():
     menu = '<div style="display:none">Read the BBC in your own language today</div>'
     out = clean_html(f"<html><body><article><p>Real content for readers to see.</p>{menu}"
                      "</article></body></html>", extract="full")
-    assert "HIDDEN" not in out
+    assert "[HIDDEN FROM READERS: hidden by CSS (display: none)] Read the BBC" in out
     planted = f'<div style="display:none">{SECRET}</div>'
     out = clean_html(f"<html><body><article><p>Real content for readers to see.</p>{planted}"
                      "</article></body></html>", extract="full")
     assert "[HIDDEN FROM READERS: hidden by CSS (display: none)]" in out
 
 
-def test_short_hidden_labels_are_not_marked():
+def test_short_hidden_labels_are_removed_not_marked():
     out = clean_html("<html><body><article><p>Real content here for readers to see "
                      "today.</p><span style=\"font-size:0\">menu</span></article></body></html>",
                      extract="full")
-    assert "HIDDEN" not in out
+    assert "HIDDEN" not in out and "menu" not in out
 
 
 def test_injection_in_color_hidden_text_is_graded_high_candidate():

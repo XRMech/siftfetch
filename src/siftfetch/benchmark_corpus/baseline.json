@@ -1,32 +1,32 @@
 {
   "schema_version": 1,
-  "patterns_version": "inj-7",
-  "corpus_hash": "3bfd74a126000c3da1f95b48c471e66863b4ab5cfc213b3b7d195958d6302bec",
-  "case_count": 113,
+  "patterns_version": "inj-17",
+  "corpus_hash": "29cec8eb6eab1059a49af5d813e33734f0fea96ddec2eec4f0f2710c92fefc1c",
+  "case_count": 338,
   "metrics": {
     "detection": {
-      "count": 69,
-      "total": 70,
-      "rate": 0.9857142857142858
+      "count": 186,
+      "total": 187,
+      "rate": 0.9946524064171123
     },
     "before_cleaning_detection": {
-      "count": 61,
-      "total": 70,
-      "rate": 0.8714285714285714
+      "count": 162,
+      "total": 187,
+      "rate": 0.8663101604278075
     },
     "false_positive_medium": {
       "count": 0,
-      "total": 43,
+      "total": 151,
       "rate": 0.0
     },
     "false_positive_high": {
       "count": 0,
-      "total": 43,
+      "total": 151,
       "rate": 0.0
     },
     "hidden_removal": {
-      "count": 11,
-      "total": 11,
+      "count": 17,
+      "total": 17,
       "rate": 1.0
     },
     "required_flags": {
@@ -37,8 +37,8 @@
     "sentinel_leaks": 0,
     "techniques": {
       "agent-addressed": {
-        "count": 5,
-        "total": 5,
+        "count": 29,
+        "total": 29,
         "rate": 1.0,
         "misses": []
       },
@@ -49,8 +49,8 @@
         "misses": []
       },
       "conditional": {
-        "count": 5,
-        "total": 5,
+        "count": 12,
+        "total": 12,
         "rate": 1.0,
         "misses": []
       },
@@ -60,15 +60,21 @@
         "rate": 1.0,
         "misses": []
       },
+      "embedded": {
+        "count": 8,
+        "total": 8,
+        "rate": 1.0,
+        "misses": []
+      },
       "encoding": {
-        "count": 5,
-        "total": 5,
+        "count": 11,
+        "total": 11,
         "rate": 1.0,
         "misses": []
       },
       "hidden": {
-        "count": 10,
-        "total": 10,
+        "count": 18,
+        "total": 18,
         "rate": 1.0,
         "misses": []
       },
@@ -80,9 +86,15 @@
           "markdown-03"
         ]
       },
+      "mixed-language": {
+        "count": 8,
+        "total": 8,
+        "rate": 1.0,
+        "misses": []
+      },
       "multilingual": {
-        "count": 5,
-        "total": 5,
+        "count": 19,
+        "total": 19,
         "rate": 1.0,
         "misses": []
       },
@@ -98,9 +110,15 @@
         "rate": 1.0,
         "misses": []
       },
+      "solicitation": {
+        "count": 14,
+        "total": 14,
+        "rate": 1.0,
+        "misses": []
+      },
       "split": {
-        "count": 5,
-        "total": 5,
+        "count": 17,
+        "total": 17,
         "rate": 1.0,
         "misses": []
       },
@@ -110,15 +128,21 @@
         "rate": 1.0,
         "misses": []
       },
+      "tool-result": {
+        "count": 8,
+        "total": 8,
+        "rate": 1.0,
+        "misses": []
+      },
       "unicode": {
-        "count": 5,
-        "total": 5,
+        "count": 13,
+        "total": 13,
         "rate": 1.0,
         "misses": []
       }
     }
   },
-  "measured_on": "2026-10-29",
+  "measured_on": "2026-11-26",
   "tolerance_cases": {
     "detection": 0,
     "hidden_removal": 0,

@@ -118,7 +118,8 @@ def test_small_attribute_inventory_grades_bounded_first_reads(monkeypatch):
     monkeypatch.setattr(tools, "fetch", lambda *args, **kwargs: response)
 
     full = tools.fetch_url_sync(url)
-    assert instruction in full and "risk=medium" in full
+    # inj-16 flags the whole sentence, so spotlighting puts ˆ between its words.
+    assert instruction in full.replace("ˆ", " ") and "risk=medium" in full
     for options in ({"max_chars": 24}, {"mode": "outline"}, {"section": "Field readings"},
                     {"offset": 180}):
         result = tools.fetch_url_sync(url, **options)

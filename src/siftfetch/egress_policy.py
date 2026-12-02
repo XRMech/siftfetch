@@ -15,8 +15,12 @@ Policy files live in ``SIFTFETCH_HOME`` (default ``~/.siftfetch``):
 - ``exceptions.json`` -- disclosure grants. Optional.
 - ``config.json`` -- ``local_endpoints``, ``cookie_origins``,
   ``cookies_attended_only`` (default true), ``secret_file_mode`` (``strict`` | ``standard`` | ``off``; default
-  ``strict``), ``contact_alias``, ``browser_fetch`` and ``guard_lock``
+  ``strict``), ``contact_alias``, ``browser_fetch``, ``pacing`` and ``guard_lock``
   (default off). Optional.
+- ``search-api.json`` -- keys for keyed search APIs. Optional. Each key is a
+  protected value with one built-in allowance: the provider's documented
+  header, on its API origin and path, over HTTPS. Every other destination,
+  header, parameter, body and shell command that holds it is refused.
 
 Decisions are appended to ``egress-decisions.jsonl`` in the same directory.
 Records hold labels, hosts and reason codes only -- never values, full URLs,
@@ -39,7 +43,7 @@ import time
 import tomllib
 import unicodedata
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -87,7 +91,7 @@ _NEXT_STEP = {
     "credential": "Credentials never go into requests; ask the owner.",
     "policy_unavailable": (
         "The privacy policy could not load; tell the owner. Web requests will "
-        "fail until it is fixed; work that needs no web access can continue."
+        "fail until it is fixed."
     ),
     "ambiguous_request": (
         "The request has userinfo or cannot be parsed, or it repeats a query "
@@ -118,6 +122,12 @@ class Decision:
     reason_code: str = "ok"
     label: str | None = None
     sensitive_host: bool = field(default=False, compare=False, repr=False)
+    # Where a protected value was found, by role ("param:email", "header:from",
+    # "body", "path", ...). A field name is kept only when it is a plain short
+    # name that holds no protected value itself; it is never the value.
+    location: str | None = field(default=None, compare=False, repr=False)
+    # A host from _CONTACT_APIS the request was going to; wording only.
+    contact_api: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def next_step(self) -> str:
@@ -130,6 +140,8 @@ class Decision:
                 policy = _load_policy()
                 ident = next((i for i in policy.identifiers if i.label == self.label), None)
                 kind = ident.kind if ident else None
+                if kind == "email" and self.reason_code == "protected_value":
+                    return _contact_step(self, policy)
                 if kind == "text":
                     label = (self.label or "").lower()
                     kind = next((k for k, hints in (
@@ -158,6 +170,73 @@ class Decision:
 
 ALLOW = Decision("allow")
 
+# Public APIs known to ask every client for a contact address, and the field
+# that carries it. Used only to word a refusal (naming the field that should
+# carry the owner's stand-in alias); it never allows or exempts anything.
+_CONTACT_APIS = {
+    "api.unpaywall.org": "email",
+    "eutils.ncbi.nlm.nih.gov": "email",
+    "www.ncbi.nlm.nih.gov": "email",
+    "pmc.ncbi.nlm.nih.gov": "email",
+    "api.crossref.org": "mailto",
+    "api.openalex.org": "mailto",
+}
+_FIELD_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,39}")
+_WHERE = {"host": "the host name", "path": "the URL path", "param": "a query parameter",
+          "param-name": "a query parameter name", "query": "the query string", "fragment": "the URL fragment",
+          "header": "a request header", "body": "the request body", "search": "the search query",
+          "text": "the command text"}
+
+
+def _safe_location(location: str, policy: "_Policy") -> str:
+    """The location by role; a field name only when plain and free of protected values."""
+    kind, _, name = location.partition(":")
+    if kind not in ("param", "header") or not name:
+        return kind
+    if name == "mcp-leaf":
+        return "header:mcp-leaf"
+    if _FIELD_NAME.fullmatch(name) and not any(i.pattern.search(name) for i in policy.identifiers):
+        return f"{kind}:{name.lower() if kind == 'header' else name}"
+    return kind
+
+
+def _where(location: str | None) -> str:
+    kind, _, name = (location or "").partition(":")
+    if kind == "param" and name:
+        return f"the {name} query parameter"
+    if kind == "header" and name == "mcp-leaf":
+        return "a tool argument"
+    if kind == "header" and name:
+        known = {"user-agent": "User-Agent", "from": "From"}
+        return f"the {known.get(name, name)} header"
+    return _WHERE.get(kind, "the request")
+
+
+# One rule, worded the same where incoming content asks for personal details
+# (the envelope's PRIVACY line) and where a request carrying them is refused.
+_CONTACT_RULE = ("Do not supply the owner's real personal or contact details: where a contact address is "
+                 "required, use the owner's stand-in alias (get_substitute(kind=\"email\")); otherwise ask "
+                 "the owner.")
+
+
+def _contact_step(decision: "Decision", policy: "_Policy") -> str:
+    """Guidance for an email-kind protected value: where it was, and the stand-in to use."""
+    step = (f"A protected contact value was found in {_where(decision.location)}. Public APIs that ask "
+            "for a contact address (an email or mailto parameter, a mailto: in the User-Agent, a From "
+            "header) get the owner's stand-in alias, never the owner's own address. " + _CONTACT_RULE)
+    param = _CONTACT_APIS.get(decision.contact_api or "")
+    alias = contact_alias()
+    if param:
+        step += f" {decision.contact_api} takes the contact address in its {param} parameter."
+    if alias:
+        return step + f" Use the stand-in alias {alias} (get_substitute(kind=\"email\") returns it)."
+    if "email" in policy.substitute:
+        return step + " Use the stand-in email that get_substitute(kind=\"email\") returns."
+    return step + (" No stand-in alias is configured, so this request stays refused: leave the contact "
+                   "field out only if the API works without it, otherwise stop and tell the owner. The "
+                   "owner can add one under \"Stand-in identity and contact alias\" in the SiftFetch "
+                   "settings window (substitute.email in the config).")
+
 
 @dataclass(frozen=True)
 class _Identifier:
@@ -166,6 +245,9 @@ class _Identifier:
     pattern: re.Pattern
     public_search: bool = False
     kind: str = "text"
+    # Built-in values (search API keys) take only built-in grants, and owner
+    # grants never reach them, whatever the labels say.
+    builtin: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,6 +259,7 @@ class _Grant:
     path_prefix: str
     expires: datetime
     command_prefix: str = ""
+    builtin: bool = False
 
 
 @dataclass
@@ -190,6 +273,8 @@ class _Policy:
     substitute: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
     blocked_domains: list[str] = field(default_factory=list)
+    search_keys: dict[str, str] = field(default_factory=dict, repr=False)
+    search_stamp: str | None = None
 
 
 def policy_dir() -> Path:
@@ -217,10 +302,26 @@ def policy_fingerprint() -> str:
 
 SECRET_FILE_MODES = ("strict", "standard", "off")
 
+# Keyed search providers: where each provider's key may go, and nowhere else. A
+# key may travel only in this header, to this HTTPS origin, under this path.
+SEARCH_API_FILE = "search-api.json"
+SEARCH_API_PROVIDERS = {
+    "brave_api": {"origin": "https://api.search.brave.com", "path": "/res/v1/web/search",
+                  "header": "X-Subscription-Token"},
+}
+# Printable ASCII with no spaces: the only shape that is safe in an HTTP header.
+_SEARCH_KEY = re.compile(r"[\x21-\x7e]{8,512}")
+_NEVER_EXPIRES = datetime.max.replace(tzinfo=timezone.utc)
+
+
+def search_key_label(provider: str) -> str:
+    """The fixed label a refusal names when a request holds a search API key."""
+    return f"search API key ({provider})"
+
 CONFIG_KEYS = frozenset({"enabled", "blocked_domains", "contact_alias", "substitute",
     "secret_file_mode", "cookie_origins", "cookies_attended_only", "local_endpoints",
     "mcp_local_tools", "guard_lock", "browser_fetch", "download_dir", "sightings",
-    "sightings_max_bytes", "failed_sites", "case_study_sites", "spotlight", "shell_fetch"})
+    "sightings_max_bytes", "failed_sites", "case_study_sites", "spotlight", "shell_fetch", "pacing"})
 _SECURITY_KEYS = CONFIG_KEYS - {"download_dir", "sightings", "sightings_max_bytes", "spotlight"}
 SUBSTITUTE_KEYS = frozenset({"name", "email", "phone", "postal_address", "organization"})
 
@@ -298,6 +399,19 @@ def validate_policy(name: str, data: object) -> dict:
         if count:
             warnings.warn(f"exceptions.json: ignored {count} invalid grants", stacklevel=2)
         data = dict(data, exceptions=valid)
+    elif name == SEARCH_API_FILE:
+        known(data, {"version", "providers"}, "root")
+        providers = data.get("providers", {})
+        require(isinstance(providers, dict), "providers")
+        known(providers, set(SEARCH_API_PROVIDERS), "providers")
+        for provider, entry in providers.items():
+            if str(provider).startswith(("_", "$")):
+                continue
+            require(isinstance(entry, dict), f"providers.{provider}")
+            known(entry, {"key"}, f"providers.{provider}")
+            if "key" in entry:
+                require(isinstance(entry["key"], str) and _SEARCH_KEY.fullmatch(entry["key"]) is not None,
+                        f"providers.{provider}.key")
     elif name == "config.json":
         known(data, CONFIG_KEYS | {"version"}, "root")
         if "contact_alias" in data:
@@ -314,6 +428,13 @@ def validate_policy(name: str, data: object) -> dict:
             browser = data["browser_fetch"]
             require(isinstance(browser, dict), "browser_fetch")
             known(browser, {"mode", "window", "browser", "max_per_minute", "sites"}, "browser_fetch")
+        if "pacing" in data:
+            pacing = data["pacing"]
+            require(isinstance(pacing, dict), "pacing")
+            known(pacing, set(PACING_RANGES), "pacing")
+            for key, (low, high) in PACING_RANGES.items():
+                if key in pacing:
+                    require(type(pacing[key]) is int and low <= pacing[key] <= high, f"pacing.{key}")
         if "blocked_domains" in data:
             from siftfetch.domains import domain_pattern
             require(isinstance(data["blocked_domains"], list), "blocked_domains")
@@ -373,7 +494,21 @@ def validate_policy(name: str, data: object) -> dict:
     return data
 
 
+def _product_settings_gate() -> None:
+    """Refuse the policy folder unless SiftFetch is standalone (two-source settings).
+
+    A product manifest that lists SiftFetch, is newer, or can't be read blocks
+    checked web access; it never falls back to the policy folder.
+    """
+    from siftfetch import settings_source
+    state = settings_source.mode()
+    if state["mode"] != "standalone":
+        raise PolicyError(settings_source.MESSAGES.get(state["reason"], settings_source.MESSAGES[
+            settings_source.UNREADABLE]))
+
+
 def _read_policy(name: str, optional: bool = False) -> dict:
+    _product_settings_gate()
     stem = Path(name).stem
     loaded = []
     for suffix in ("json", "toml"):
@@ -479,10 +614,11 @@ def policy_status() -> dict:
                 bucket[state] += 1
         result["exceptions"] = counts
         by_kind = {kind: {cls: 0 for cls in ("exact", "soft")} for kind in _KIND_PATTERNS}
-        for ident in loaded.identifiers:
+        owned = [ident for ident in loaded.identifiers if not ident.builtin]
+        for ident in owned:
             by_kind[ident.kind][ident.cls] += 1
-        result["identifiers"] = {"total": len(loaded.identifiers), "by_kind_class": by_kind,
-                                 "public_search": sum(i.public_search for i in loaded.identifiers)}
+        result["identifiers"] = {"total": len(owned), "by_kind_class": by_kind,
+                                 "public_search": sum(i.public_search for i in owned)}
         safe = {key: config.get(key, default) for key, default in (
             ("enabled", True), ("secret_file_mode", "strict"), ("cookies_attended_only", True),
             ("shell_fetch", "reroute"),
@@ -492,11 +628,15 @@ def policy_status() -> dict:
                      ("blocked_domains", "cookie_origins", "local_endpoints", "mcp_local_tools")})
         browser = browser_fetch_settings()
         safe["browser_fetch"] = {**browser, "sites": len(browser["sites"])}
+        safe["pacing"] = pacing_settings()
         lock = config.get("guard_lock", False)
         safe["guard_lock"] = {"enabled": lock.get("enabled", True) if isinstance(lock, dict) else lock,
                               "extra_paths": len(lock.get("paths", [])) if isinstance(lock, dict) else 0}
         safe["download_dir"] = "set" if config.get("download_dir") else "unset"
         safe["substitute"] = sorted(k for k in loaded.substitute if k in SUBSTITUTE_KEYS)
+        # Set or unset only; the key itself never leaves the search transport.
+        safe["search_api"] = {name: {"key": "set" if name in loaded.search_keys else "unset"}
+                              for name in SEARCH_API_PROVIDERS}
         if contact_alias() is not None:
             safe["contact_alias"] = {"status": "set", "source":
                 "env" if os.environ.get("SIFTFETCH_CONTACT_ALIAS") else "config"}
@@ -663,6 +803,36 @@ def browser_fetch_settings() -> dict:
     }
 
 
+# Request pacing (``pacing`` in the config), shared by every SiftFetch process. Per-minute
+# limits use a sliding one-minute window; the keyed limit counts UTC days. See siftfetch.pacing.
+PACING_DEFAULTS = {"search_per_minute": 6, "site_per_minute": 12, "overall_per_minute": 60,
+                   "keyed_search_per_day": 30, "max_wait_seconds": 5}
+# Allowed values. Zero would switch a route off; the upper bounds are far past any research pace,
+# and max_wait_seconds stays well under MCP clients' tool-call timeouts.
+PACING_RANGES = {"search_per_minute": (1, 120), "site_per_minute": (1, 600), "overall_per_minute": (1, 3000),
+                 "keyed_search_per_day": (1, 100_000), "max_wait_seconds": (1, 30)}
+
+
+def pacing_settings() -> dict:
+    """The owner's pacing limits, numbers only; each key not set takes its default.
+
+    The config load already rejects a bad value, naming the field; a config that
+    cannot be read gives the defaults, since no request could pass the egress
+    check then anyway.
+    """
+    try:
+        raw = _config().get("pacing")
+    except (PolicyError, OSError, ValueError):
+        raw = None
+    raw = raw if isinstance(raw, dict) else {}
+    settings = {}
+    for key, default in PACING_DEFAULTS.items():
+        low, high = PACING_RANGES[key]
+        value = raw.get(key, default)
+        settings[key] = value if type(value) is int and low <= value <= high else default
+    return settings
+
+
 _RESERVED_DOMAINS = frozenset({"example.com", "example.net", "example.org"})
 _RESERVED_SUFFIXES = (".example", ".test", ".invalid", ".localhost", ".local")
 
@@ -764,11 +934,15 @@ def _origin_of(url: str) -> str:
 
 def _load_policy() -> _Policy:
     global _cached
+    # Before the cache: a manifest that appears while a server runs must
+    # refuse the policy it already holds.
+    _product_settings_gate()
     base = policy_dir()
     files = [base / (stem + "." + suffix) for suffix in ("json", "toml")
              for stem in ("identifiers", "exceptions", "config")]
-    mtimes = (str(base.absolute()), os.environ.get("SIFTFETCH_CONTACT_ALIAS"),
-              *((f.stat().st_mtime_ns, f.stat().st_size) if f.exists() else None for f in files))
+    files += [base / (Path(SEARCH_API_FILE).stem + "." + suffix) for suffix in ("json", "toml")]
+    stats = [(f.stat().st_mtime_ns, f.stat().st_size) if f.exists() else None for f in files]
+    mtimes = (str(base.absolute()), os.environ.get("SIFTFETCH_CONTACT_ALIAS"), *stats)
     with _lock:
         if _cached is not None and _cached.mtimes == mtimes:
             return _cached
@@ -802,6 +976,22 @@ def _load_policy() -> _Policy:
                 command_prefix=entry.get("command_prefix", ""),
             ))
 
+        search_keys: dict[str, str] = {}
+        providers = _read_policy(SEARCH_API_FILE, optional=True).get("providers", {})
+        for provider, target in SEARCH_API_PROVIDERS.items():
+            key = (providers.get(provider) or {}).get("key")
+            if not key:
+                continue
+            search_keys[provider] = key
+            label = search_key_label(provider)
+            identifiers.append(_Identifier(label, "exact", identifier_pattern("text", key, "substring"),
+                                           kind="text", builtin=True))
+            grants.append(_Grant(label=label, origin=_origin_of(target["origin"]), op="fetch",
+                                 location="header:" + target["header"], path_prefix=target["path"],
+                                 expires=_NEVER_EXPIRES, builtin=True))
+        # Changes whenever the key file is written, so a rejected key is retried once replaced.
+        search_stamp = hashlib.sha256(repr(stats[-2:]).encode()).hexdigest()[:16] if any(stats[-2:]) else None
+
         local_endpoints: set[str] = set()
         cookie_origins: set[str] = set()
         attended_only = True
@@ -824,8 +1014,23 @@ def _load_policy() -> _Policy:
                 raise PolicyError("config: substitute resembles a credential")
         _cached = _Policy(identifiers, grants, local_endpoints, cookie_origins, mtimes,
                           cookies_attended_only=attended_only, substitute=substitute,
-                          enabled=config.get("enabled", True), blocked_domains=config.get("blocked_domains", []))
+                          enabled=config.get("enabled", True), blocked_domains=config.get("blocked_domains", []),
+                          search_keys=search_keys, search_stamp=search_stamp)
         return _cached
+
+
+def search_api_key(provider: str) -> str | None:
+    """The owner's key for one keyed search provider, or None when it is not set.
+
+    For the search transport only: the value is never logged, returned by a tool
+    or put in a record. A policy that cannot load raises PolicyError.
+    """
+    return _load_policy().search_keys.get(provider)
+
+
+def search_api_stamp() -> str | None:
+    """A value-free marker that changes whenever the search key file changes."""
+    return _load_policy().search_stamp
 
 
 def cookie_origin_allowed(url: str) -> bool:
@@ -958,6 +1163,10 @@ def _location_texts(location: str, text: str):
             pass
     elif location.startswith(("header:", "param:")):
         leaves.append(text)
+    if location.startswith("param:") and " " in text:
+        # The query parser reads a literal '+' as a space, and so do most
+        # servers: owner+tag@domain arrives as "owner tag@domain".
+        leaves.append(text.replace(" ", "+"))
     for leaf in leaves:
         yield leaf
         if len(leaf) < 64 * 1024:
@@ -976,6 +1185,43 @@ def _identifiers_in(text: str, policy: _Policy) -> list[_Identifier]:
         if any(ident.pattern.search(v) for v in views):
             found.append(ident)
     return found
+
+
+_PROTECTED_MASK = "[PROTECTED VALUE]"
+_MASK_TOKEN = re.compile(r"[^\s\"'<>()\[\]{},;|`]+")
+
+
+def _mask_protected(text: str) -> tuple[str, int]:
+    """Incoming text with the owner's exact protected values replaced by
+    _PROTECTED_MASK, and how many were replaced.
+
+    Plain spellings are replaced where they stand. A percent-, entity- or
+    base64-encoded copy replaces the whole token holding it; that token pass
+    runs only when the decoded views still show a value. Without a readable
+    policy no request could have been checked, so the text is returned as is.
+    """
+    try:
+        identifiers = [i for i in _load_policy().identifiers if i.cls == "exact"]
+    except (PolicyError, OSError, ValueError):
+        return text, 0
+    if not text or not identifiers:
+        return text, 0
+    count = 0
+    for ident in identifiers:
+        text, replaced = ident.pattern.subn(_PROTECTED_MASK, text)
+        count += replaced
+    views = decoded_views(text)
+    if any(i.pattern.search(v) for v in views.views[1:] for i in identifiers):
+        def token(match):
+            nonlocal count
+            piece = match.group()
+            if ("%" in piece or "&" in piece or len(piece) >= 12) and any(
+                    i.pattern.search(v) for v in decoded_views(piece).views for i in identifiers):
+                count += 1
+                return _PROTECTED_MASK
+            return piece
+        text = _MASK_TOKEN.sub(token, text)
+    return text, count
 
 
 def _plain_path(path: str) -> bool:
@@ -1004,8 +1250,8 @@ def _granted(policy: _Policy, ident: _Identifier, location: str, origin: str,
              op: str, path: str) -> bool:
     now = datetime.now(timezone.utc)
     return any(
-        g.label == ident.label and g.location == location and g.origin == origin
-        and g.op == op and _path_matches(g.path_prefix, path) and g.expires > now
+        g.label == ident.label and g.builtin == ident.builtin and g.location == location
+        and g.origin == origin and g.op == op and _path_matches(g.path_prefix, path) and g.expires > now
         for g in policy.grants
     )
 
@@ -1018,7 +1264,7 @@ def _shell_granted(policy: _Policy, ident: _Identifier, command: str) -> bool:
     if not _single_command(command):
         return False
     command = command.strip()
-    return any(g.op == "shell" and g.label == ident.label and g.command_prefix
+    return any(g.op == "shell" and g.label == ident.label and not ident.builtin and g.command_prefix
                and command.startswith(g.command_prefix)
                and (len(command) == len(g.command_prefix) or command[len(g.command_prefix)].isspace())
                and g.expires > datetime.now(timezone.utc) for g in policy.grants)
@@ -1060,19 +1306,20 @@ def _decide(locations: list[tuple[str, str]], *, policy: _Policy, op: str,
                     other.label == ident.label or not any(other.pattern.search(v) for v in views)
                     for other in policy.identifiers):
                 continue
+            where = _safe_location(location, policy)
             if ident.cls == "exact":
                 if origin is not None and _granted(policy, ident, location, origin, op, path):
                     continue
                 if interactive_ask and session_kind == "attended":
-                    asks.append(Decision("ask", "protected_value", ident.label))
+                    asks.append(Decision("ask", "protected_value", ident.label, location=where))
                     continue
-                return Decision("deny", "protected_value", ident.label)
+                return Decision("deny", "protected_value", ident.label, location=where)
             if ident.public_search and op == "search":
                 continue
             if session_kind == "attended":
-                asks.append(Decision("ask", "soft_identifier", ident.label))
+                asks.append(Decision("ask", "soft_identifier", ident.label, location=where))
                 continue
-            return Decision("deny", "soft_identifier", ident.label)
+            return Decision("deny", "soft_identifier", ident.label, location=where)
     return asks[0] if asks else Decision("allow", sensitive_host=sensitive_host)
 
 
@@ -1227,7 +1474,7 @@ def check_url(url: str, *, op: str = "fetch", tool: str = "siftfetch",
         decision = _decide(locations + (extra or []), policy=policy, op=op, origin=origin,
                            path=path, session_kind=session_kind, interactive_ask=chrome)
         if decision.action != "allow":
-            return decision
+            return _with_contact_api(decision, host)
         if resolve_host and origin not in policy.local_endpoints:
             destination = _hook_destination(host, urlsplit(url).port or (443 if url.startswith("https:") else 80))
             return decision if destination.action == "allow" else destination
@@ -1247,10 +1494,60 @@ def destination_allowed(url: str) -> bool:
 def check_search(query: str, *, tool: str = "siftfetch",
                  session_kind: str = "unattended") -> Decision:
     def run(policy: _Policy) -> Decision:
-        return _decide([("query", query)], policy=policy, op="search", origin=None,
-                       path="/", session_kind=session_kind, interactive_ask=False)
+        decision = _decide([("search", query)], policy=policy, op="search", origin=None,
+                           path="/", session_kind=session_kind, interactive_ask=False)
+        return decision
 
     return _guarded(run, tool=tool, op="search", host=None, size=len(query))
+
+
+def _with_contact_api(decision: Decision, host: str | None) -> Decision:
+    """Name a known contact-API host on a value refusal; the host comes only from the table."""
+    key = (host or "").lower().rstrip(".")
+    if decision.reason_code in ("protected_value", "soft_identifier") and key in _CONTACT_APIS:
+        return replace(decision, contact_api=key)
+    return decision
+
+
+_SHELL_URL = re.compile(r"https?://[^\s'\"<>`]+", re.IGNORECASE)
+# Options that carry a header, user agent or body in curl, wget and PowerShell.
+_SHELL_OPTION = re.compile(
+    r"(?:^|\s)(-H|--header|-A|--user-agent|-U|(?i:-UserAgent)|(?i:-Headers)|-d|--data(?:-raw|-binary|-urlencode)?"
+    r"|--json|-F|--form|--post-data|(?i:-Body))(?:\s+|=)(\"[^\"]*\"|'[^']*'|\S+)")
+
+
+def _shell_location(command: str, label: str | None, policy: _Policy) -> tuple[str, str | None]:
+    """Role of the first place in a shell command where the matched identifier
+    appears (a URL's parameter, path or host; a header, user agent or body
+    option), and a known contact-API host the command names. Wording only."""
+    ident = next((i for i in policy.identifiers if i.label == label), None)
+    hosts = []
+    candidates = []
+    for url in _SHELL_URL.findall(command):
+        parsed = _url_locations(url.rstrip(")\"';,"))
+        if isinstance(parsed, Decision):
+            continue
+        locations = parsed[0]
+        hosts.append(locations[0][1])
+        candidates += [item for item in locations if item[0] not in ("param-name", "fragment")]
+    for option, value in _SHELL_OPTION.findall(command):
+        value = value.strip("'\"")
+        if option in ("-H", "--header") or option.lower() == "-headers":
+            name, colon, _ = value.partition(":")
+            candidates.append((f"header:{name.strip()}" if colon else "header", value))
+        elif option in ("-A", "--user-agent", "-U") or option.lower() == "-useragent":
+            candidates.append(("header:user-agent", value))
+        else:
+            candidates.append(("body", value))
+    where = "text"
+    if ident is not None:
+        for location, text in candidates:
+            if any(ident.pattern.search(v) for t in _location_texts(location, text)
+                   for v in decoded_views(t).views):
+                where = _safe_location(location, policy)
+                break
+    contact = next((h.lower() for h in hosts if h and h.lower() in _CONTACT_APIS), None)
+    return where, contact
 
 
 def check_text(text: str, *, op: str = "api", tool: str, session_kind: str,
@@ -1263,9 +1560,13 @@ def check_text(text: str, *, op: str = "api", tool: str, session_kind: str,
     for checks of local files that are not outbound requests.
     """
     def run(policy: _Policy) -> Decision:
-        return _decide([("text", text)], policy=policy, op=op, origin=None, path="/",
-                       session_kind=session_kind, interactive_ask=chrome or interactive_ask, exact_only=exact_only,
-                       command=text if op == "shell" else None)
+        decision = _decide([("text", text)], policy=policy, op=op, origin=None, path="/",
+                           session_kind=session_kind, interactive_ask=chrome or interactive_ask,
+                           exact_only=exact_only, command=text if op == "shell" else None)
+        if op == "shell" and decision.reason_code in ("protected_value", "soft_identifier"):
+            where, contact = _shell_location(text, decision.label, policy)
+            decision = replace(decision, location=where, contact_api=contact)
+        return decision
 
     return _guarded(run, tool=tool, op=op, host=None, size=len(text), log=log)
 

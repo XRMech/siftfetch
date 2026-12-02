@@ -261,8 +261,13 @@ def test_release_during_render(public_page, monkeypatch):
         assert len(seen) == 1
 
 
-def test_concurrent_flows(public_page):
+def test_concurrent_flows(public_page, tmp_path):
     origin, seen = public_page
+    # 24 flows read one simulated public site at once: a burst the default pace (12 a minute
+    # per site) refuses by design. This test is about capture isolation, so the owner's
+    # pacing setting is raised for it; the assertions below are unchanged.
+    (tmp_path / "config.json").write_text(
+        '{"blocked_domains":["blocked.example"],"pacing":{"site_per_minute":48,"overall_per_minute":48}}')
     with ExitStack() as stack:
         flows = [stack.enter_context(ResearchFlow()) for _ in range(24)]
         with ThreadPoolExecutor(max_workers=len(flows)) as pool:

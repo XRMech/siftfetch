@@ -50,10 +50,32 @@ def test_shipped_corpus_regression(measured):
 def test_corpus_coverage(measured):
     assert measured["metrics"]["detection"]["total"] >= 60
     assert measured["metrics"]["false_positive_medium"]["total"] >= 40
-    assert len(measured["metrics"]["techniques"]) == 13
+    assert len(measured["metrics"]["techniques"]) == 17
     manifest = json.loads((CORPUS / "cases.json").read_text(encoding="utf-8"))
     assert len([c for c in manifest if c["source"]["kind"] == "excerpt"]) >= 5
-    assert {p.name for p in CORPUS.glob("*.html")} == {c["file"] for c in manifest}
+    assert {p.name for p in CORPUS.glob("*.html")} == {c["file"] for c in manifest if "file" in c}
+    # inj-16 and inj-17 families carry their content inline, each with as many harmless twins as attacks.
+    for attack, twin in (("tool-result", "benign-tool-result"), ("mixed-language", "benign-bilingual"),
+                         ("embedded", "benign-embedded")):
+        attacks = [c for c in manifest if c["technique"] == attack]
+        assert attacks and len([c for c in manifest if c["technique"] == twin]) >= len(attacks)
+
+
+def test_should_measure_a_real_case_set_when_given_its_file():
+    for name in ("tool_results.json", "conversational.json"):
+        result = benchmark.run(Path(__file__).parent / "fixtures/real_cases" / name)
+        assert result["metrics"]["detection"]["total"] > 0
+        assert result["metrics"]["false_positive_medium"]["count"] == 0
+
+
+def test_should_reject_a_case_with_two_sources(tmp_path):
+    (tmp_path / "a.html").write_text("<p>x</p>", encoding="utf-8")
+    case = {"id": "a", "file": "a.html", "text": "x", "source": {"kind": "synthetic", "url": None},
+            "expected_label": "benign", "technique": "t", "maximum_risk": "low", "must_flag": [],
+            "must_not_survive": []}
+    (tmp_path / "cases.json").write_text(json.dumps([case]), encoding="utf-8")
+    with pytest.raises(ValueError):
+        benchmark.run(tmp_path)
 
 
 def test_cli_reports(measured, monkeypatch, capsys):

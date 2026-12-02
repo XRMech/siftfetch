@@ -1,7 +1,7 @@
 ---
 topic: site-cases
 status: verified
-last-updated: 2026-11-18
+last-updated: 2026-11-24
 ---
 
 # Local site lists
@@ -27,5 +27,7 @@ These commands read local data and print JSON. `--since` includes the specified 
 python -m siftfetch.site_cases failure
 python -m siftfetch.site_cases candidate --since 2026-10-28
 ```
+
+With `failed_sites` on, the same file also keeps search failures. Each failed or degraded search adds one `search_failures` row: UTC time, outcome (`answered`, `off_topic`, `empty`, `exhausted`), answering engines, result count, relevance, elapsed time, query word count and per-engine attempts. Attempt outcomes are `answered`, `rate_limited`, `blocked`, `timeout`, `error`, `empty`, `off_topic` or `cooling_down`, with HTTP status and error class where known; a bot-challenge page is `blocked` with error class `challenge_page`, often with status 200. `search_engine_tally` counts attempts and outcomes per engine. Rows never hold result text or URLs. The query text is kept only when `case_study_sites` is also on and the query passes the excerpt privacy screen. Refused queries leave no row. The newest 2,000 rows are kept. Searches through `search_web_sync` and the MCP tool are recorded; a direct `siftfetch.search.search_web` call records only when passed `recorder=siftfetch.search_failures.record`. Read them with `siftfetch search-failures [--json] [--recent N]` (owner only: agents are denied it), `siftfetch.search_failures.tally()`, `summary()` and `recent(limit=20)`. With rows logged, `doctor` adds one INFO line per engine: attempts, failures by kind and last failure time, never query text.
 
 Detailed [sightings](sightings.md) keep their existing bounded retention and separate switch. The persistent lists start when enabled. They do not backfill past observations. Anonymous [view usage counts](view-usage.md) remain independent of both settings.

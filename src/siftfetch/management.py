@@ -16,10 +16,36 @@ import uuid
 from siftfetch import egress_policy as policy, saving
 
 HANDOFF = 'Refused: change is not provably tightening. Owner: edit the file by hand in your editor.'
+# The policy file's TOML layout can't be edited in place; the settings window offers a rewrite.
+POLICY_LAYOUT = 'Refused: the settings file layout cannot be edited in place.'
 
 
 def _lock(value):
     return value if isinstance(value, dict) else {'enabled': value, 'paths': []}
+
+
+# Policy defaults stand in for an absent key, so absent -> default is a no-op.
+_SHELL_FETCH_ORDER = {'off': 0, 'reroute': 1, 'deny': 2}
+_SIGHTINGS_ORDER = {'off': 0, 'on': 1}
+
+
+def _raises_string(order, default, present, old, new):
+    """True when new is a known value no lower than old (or the default when absent).
+
+    Types are checked before membership: an unhashable value must refuse, not raise.
+    """
+    if type(new) is not str or new not in order:
+        return False
+    if not present:
+        return order[new] >= order[default]
+    return type(old) is str and old in order and order[new] >= order[old]
+
+
+def _raises_spotlight(present, old, new):
+    # Only off -> on is ordered; paragraph and words are different markings, not levels.
+    if type(new) is not str or new not in ('paragraph', 'words'):
+        return False
+    return new == 'paragraph' if not present else type(old) is str and old == 'off'
 
 
 def classify(before, after, *, client=False):
@@ -58,8 +84,14 @@ def classify(before, after, *, client=False):
                 policy.validate_policy('config.json', {key: new})
         elif client and key == 'web_search':
             ok = old in (None, 'disabled', 'cached', 'indexed', 'live') and new == 'disabled'
-        elif client and key == 'ignore_default_excludes':
-            ok = (old is None or type(old) is bool) and new is False
+        elif not client and key == 'shell_fetch':
+            ok = _raises_string(_SHELL_FETCH_ORDER, 'reroute', key in before, old, new)
+        elif not client and key == 'sightings':
+            ok = _raises_string(_SIGHTINGS_ORDER, 'on', key in before, old, new)
+        elif not client and key == 'spotlight':
+            ok = _raises_spotlight(key in before, old, new)
+        elif not client and key == 'cookies_attended_only':
+            ok = new is True and (key not in before or type(old) is bool)
         else:
             ok = False
         if not ok:
@@ -100,9 +132,6 @@ def client_transition(before, after, *, replace=False):
             continue
         if key == 'web_search':
             if not classify({key: old}, {key: new}, client=True):
-                return False
-        elif key == 'shell_environment_policy':
-            if not isinstance(new, dict) or not classify(old or {}, new, client=True):
                 return False
         elif key == 'permissions':
             if not isinstance(new, dict) or not classify(old or {}, new, client=True):
@@ -452,11 +481,22 @@ def edit_toml(text, intended):
     _, _, arrays = locations()
     current = tomllib.loads(''.join(lines))
     before, after = dict(leaves(current, arrays)), dict(leaves(intended, arrays))
-    for path in before.keys() | after.keys():
+    rewritten = set()
+    for path in sorted(before.keys() | after.keys(), key=lambda p: [str(part) for part in p]):
         old, new = before.get(path, missing), after.get(path, missing)
-        if old == new:
+        if old == new or any(path[:len(done)] == done for done in rewritten):
             continue
         found, headers, _ = locations()
+        # A leaf inside an inline table (`siftfetch = { command = ... }`) has no
+        # line of its own: the assignment that holds the table is rewritten whole,
+        # or removed when intended no longer has it. The final parse checks it.
+        holder = next((path[:i] for i in range(len(path) - 1, 0, -1) if path[:i] in found), None)
+        if path not in found and holder is not None and not any(isinstance(part, int) for part in holder):
+            start, end, prefix = found[holder]
+            value = get(intended, holder)
+            lines[start:end] = [prefix + _toml_value(value) + newline] if value is not missing else []
+            rewritten.add(holder)
+            continue
         if path in found:
             start, end, prefix = found[path]
             # Retain inline comments on single-line assignments.
@@ -527,15 +567,24 @@ def edit_toml(text, intended):
     return result
 
 
-def policy_plan(changes, *, required=True):
+def policy_plan(changes, *, required=True, weaken=False, rewrite=False):
+    """(path, raw, text) per policy file that changes; refuses before any write.
+
+    Without weaken every file's change must classify as a tightening. With
+    weaken the result is only validated: the settings window passes it after
+    the owner confirmed the weakening in a native dialog, never otherwise.
+    A TOML file whose layout can't be edited in place raises POLICY_LAYOUT; with
+    rewrite (the settings window, after the owner's Yes) it is written whole:
+    every setting kept, comments and layout not.
+    """
     if not isinstance(changes, dict):
         raise ValueError(HANDOFF)
     config = baseline(required=required)
     updated = merge(config, changes)
     policy.validate_policy('config.json', updated)
-    if not classify(config, updated):
+    if not weaken and not classify(config, updated):
         raise ValueError(HANDOFF)
-    if 'enabled' in changes and os.environ.get('SIFTFETCH_ENABLED') == '0':
+    if not weaken and 'enabled' in changes and os.environ.get('SIFTFETCH_ENABLED') == '0':
         raise ValueError(HANDOFF)
     base = policy.policy_dir()
     paths = [base / ('config.' + ext) for ext in ('json', 'toml') if (base / ('config.' + ext)).exists()]
@@ -549,25 +598,63 @@ def policy_plan(changes, *, required=True):
         before = tomllib.loads(text) if path.suffix == '.toml' else json.loads(text)
         after = merge(before, changes)
         policy.validate_policy(path.name, after)
-        if not classify(before, after):
+        if not weaken and not classify(before, after):
             raise ValueError(HANDOFF)
-        encoded = edit_toml(text, after) if path.suffix == '.toml' else json.dumps(after, indent=2) + '\n'
-        if before != after:
-            plan.append((path, raw, encoded))
+        if before == after:
+            continue
+        if path.suffix == '.toml':
+            try:
+                encoded = edit_toml(text, after)
+            except ValueError:
+                if not rewrite:
+                    raise ValueError(POLICY_LAYOUT) from None
+                from siftfetch.client_entries import dump_toml
+                encoded = dump_toml(after)
+        else:
+            encoded = json.dumps(after, indent=2) + '\n'
+        plan.append((path, raw, encoded))
     return plan
 
 
-def tighten(changes):
-    written = 0
+def tighten(changes, *, rewrite=False):
+    return _write_policy(changes, weaken=False, rewrite=rewrite)
+
+
+def loosen(changes, *, rewrite=False):
+    """Write a policy change that is not a tightening. Only the settings window
+    calls this, after the owner confirmed the change in a native dialog."""
+    return _write_policy(changes, weaken=True, rewrite=rewrite)
+
+
+def _parsed(path, text):
+    return tomllib.loads(text) if path.suffix == '.toml' else json.loads(text)
+
+
+def _write_policy(changes, *, weaken, rewrite=False):
+    """Each written file is read back and must parse to what was meant; otherwise
+    every file written here is put back and the result says verify-failed."""
+    written = []
     try:
-        plan = policy_plan(changes)
+        plan = policy_plan(changes, weaken=weaken, rewrite=rewrite)
         for path, raw, text in plan:
             atomic_write(path, text, raw)
-            written += 1
+            written.append((path, raw, text))
+            try:
+                same = _parsed(path, path.read_bytes().decode('utf-8')) == _parsed(path, text)
+            except (ValueError, OSError, UnicodeDecodeError):
+                same = False
+            if not same:
+                for done, before, wrote in reversed(written):
+                    atomic_write(done, before.decode('utf-8'), wrote.encode('utf-8'), backup=False) \
+                        if before is not None else done.unlink(missing_ok=True)
+                policy._cached = None
+                return {'ok': False, 'changed_files': 0, 'code': 'verify-failed',
+                        'message': 'Read-back differed; the original file was put back.'}
         policy._cached = None
         return {'ok': True, 'changed_files': len(plan), 'message': 'Tightening applied.'}
-    except (ValueError, OSError, TypeError):
-        return {'ok': False, 'changed_files': written, 'message': HANDOFF +
+    except (ValueError, OSError, TypeError) as exc:
+        code = 'policy-layout' if str(exc) == POLICY_LAYOUT else None
+        return {'ok': False, 'changed_files': len(written), 'code': code, 'message': HANDOFF +
                 (' Partial write; retain backups and inspect locally.' if written else '')}
 
 
@@ -594,6 +681,12 @@ def temporary_interpreter():
         for part in executable.parts))
 
 
+# The names of cli._TIGHTEN, spelled out here so the hook's grammar never
+# imports the CLI; a test keeps the two equal.
+_TIGHTEN_NAMES = ('enabled', 'guard-lock', 'secret-files', 'browser-off', 'shell-deny', 'shell-reroute',
+                  'spotlight-on', 'sightings-on', 'logins-attended')
+
+
 def management_argv_allowed(args):
     """Small exact grammar for the shell guard, independent of TTY or markers."""
     if args and args[0] == 'get':
@@ -609,7 +702,7 @@ def management_argv_allowed(args):
     if action == 'setup':
         options['--preset'] = ('standard', 'lockdown', 'strict', 'custom')
     if action == 'tighten':
-        return len(rest) == 1 and rest[0] in ('enabled', 'guard-lock', 'secret-files', 'browser-off') or (
+        return len(rest) == 1 and rest[0] in _TIGHTEN_NAMES or (
             len(rest) == 2 and rest[0] == 'blocked-domain')
     seen = set()
     while rest:

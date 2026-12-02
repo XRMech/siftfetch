@@ -1,0 +1,4 @@
+# The double-click settings starters: cmd.exe reads batch files with CRLF
+# endings; /bin/sh needs LF.
+/SiftFetch[[:space:]]Settings.cmd text eol=crlf
+/SiftFetch[[:space:]]Settings.command text eol=lf

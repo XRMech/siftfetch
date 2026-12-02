@@ -37,8 +37,8 @@ def paragraphs(text):
 
 
 def protected_inline(text):
-    """Inline code and link destinations, which must not be rewritten."""
-    return list(re.finditer(r"(`+).*?\1|\[HIDDEN FROM READERS:[^]]*\]|\[END HIDDEN\]|(?<=\]\()(?:(?:[^()\n]|\([^()\n]*\))*)(?=\))", text))
+    """Inline code, link destinations and SiftFetch's own region markers, which must not be rewritten."""
+    return list(re.finditer(r"(`+).*?\1|\[HIDDEN FROM READERS:[^]]*\]|\[END HIDDEN\]|\[(?:END )?DOCUMENT METADATA\]|(?<=\]\()(?:(?:[^()\n]|\([^()\n]*\))*)(?=\))", text))
 
 
 def mask_inline(text):

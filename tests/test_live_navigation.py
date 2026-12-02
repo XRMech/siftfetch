@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import socket
 import sys
@@ -291,34 +292,44 @@ def test_task_cancel_during_browser_close_waits_for_async_teardown(page_flow, mo
         flow.close()
 
 
-@pytest.mark.parametrize("interruption", ["cancel", "timeout", "failed", "stalled"])
-def test_driver_acquisition_owns_partial_transport(page_flow, monkeypatch, interruption):
+def _slot_held(slots):
+    if slots.acquire(blocking=False):
+        slots.release()
+        return False
+    return True
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "timeout", "failed", "late", "never"])
+def test_driver_start_is_never_cancelled_and_its_result_is_stopped(page_flow, monkeypatch, caplog,
+                                                                   interruption):
     start, _ = page_flow
     flow, handle = start("<main>" + "Station report. " * 80 + "</main>")
     slots = threading.BoundedSemaphore(1)
     monkeypatch.setattr(nav, "_SLOTS", slots)
-    monkeypatch.setattr(nav, "_CLOSE_SECONDS", 0.15)
+    monkeypatch.setattr(nav, "_SETTLE_SECONDS", 0.15)
+    caplog.set_level(logging.WARNING, logger=nav.__name__)
+    stops, cancelled_starts = [], []
 
     async def run():
         entered, ready = asyncio.Event(), asyncio.Event()
-        drained = []
         class Manager:
             async def start(self):
                 entered.set()
-                await ready.wait()
+                try:
+                    await ready.wait()
+                except asyncio.CancelledError:
+                    cancelled_starts.append(True)
+                    raise
                 if interruption == "failed":
                     raise RuntimeError("synthetic readiness failure")
                 return SimpleNamespace(stop=self.stop)
 
             async def stop(self):
                 await asyncio.sleep(0)
-                assert not slots.acquire(blocking=False)
-                drained.append("ready")
+                stops.append("slot held" if _slot_held(slots) else "slot released")
 
             async def __aexit__(self, *exc):
-                await asyncio.sleep(0)
-                assert not slots.acquire(blocking=False)
-                drained.append("partial")
+                pytest.fail("Cleanup must stop the started object, not the manager mid-start")
 
         api = SimpleNamespace(async_playwright=Manager)
         monkeypatch.setitem(sys.modules, "playwright.async_api", api)
@@ -336,56 +347,67 @@ def test_driver_acquisition_owns_partial_transport(page_flow, monkeypatch, inter
             else:
                 task.cancel()
             await asyncio.sleep(0.01)
-            assert not task.done() and not slots.acquire(blocking=False)
-            if interruption != "stalled":
+            assert not task.done() and _slot_held(slots)
+            if interruption in {"cancel", "timeout"}:
                 ready.set()
         expected = {"timeout": TimeoutError, "failed": RuntimeError}.get(interruption, asyncio.CancelledError)
         with pytest.raises(expected):
             await asyncio.wait_for(task, timeout=2)
-        assert drained == (["partial"] if interruption in {"stalled", "failed"} else ["ready"])
-        assert slots.acquire(blocking=False)
-        slots.release()
+        assert not cancelled_starts and not _slot_held(slots)
+        if interruption in {"cancel", "timeout"}:
+            assert stops == ["slot held"]
+        elif interruption == "failed":
+            assert stops == []
+        else:
+            # The bounded wait expired: the slot is free, the start keeps
+            # running, and the abandonment is logged rather than silent.
+            assert stops == [] and "did not settle" in caplog.text
+            if interruption == "late":
+                reapers = list(nav._REAPERS)
+                assert reapers
+                ready.set()
+                await asyncio.wait_for(asyncio.gather(*reapers), timeout=2)
+                assert stops == ["slot released"] and "completed after" in caplog.text
     try:
         asyncio.run(run())
     finally:
         flow.close()
+    if interruption == "never":
+        # Only event-loop shutdown cancels a start that never settles.
+        assert cancelled_starts == [True] and "Event loop closed" in caplog.text
 
 
-@pytest.mark.parametrize("case", ["failure", "cancel", "mcp-timeout"])
-def test_real_playwright_transport_spawn_failure_or_late_pipe(page_flow, monkeypatch, case):
+@pytest.mark.parametrize("case", ["failure", "cancel", "mcp-timeout", "late"])
+def test_real_playwright_transport_spawn_failure_or_late_driver(page_flow, monkeypatch, caplog, case):
+    # Real Playwright public entry point (async_playwright, via nav) with only
+    # the OS boundary faked: asyncio.create_subprocess_exec is the stdlib call
+    # every Playwright release from 1.48 uses to spawn its driver. The fake
+    # fails or delays the spawn, then hands over to the real bundled driver,
+    # so "stopped" means a real driver process exited. No playwright._impl
+    # module is imported, so the test survives internal moves.
     pytest.importorskip("playwright.async_api")
-    from playwright._impl import _transport
     start, _ = page_flow
     flow, handle = start("<main>" + "Station report. " * 80 + "</main>")
     slots = threading.BoundedSemaphore(1)
     monkeypatch.setattr(nav, "_SLOTS", slots)
-    monkeypatch.setattr(nav, "_CLOSE_SECONDS", 0.03)
-    monkeypatch.setattr(_transport, "get_driver_env", lambda: {})
+    monkeypatch.setattr(nav, "_SETTLE_SECONDS", 0.2 if case == "late" else 15)
+    caplog.set_level(logging.WARNING, logger=nav.__name__)
+    real_spawn = asyncio.create_subprocess_exec
+    drivers = []
 
     async def run():
         spawning, release_spawn = asyncio.Event(), asyncio.Event()
-        class InMemoryProcess:
-            stdin = None
-            closed = False
-            def write(self, data):
-                pass
-            def close(self):
-                self.closed = True
-                self.stdout.feed_eof()
-            async def communicate(self):
-                return b"", b""
-        proc = InMemoryProcess()
-        proc.stdin = proc
         async def spawn(*args, **kwargs):
-            proc.stdout = asyncio.StreamReader()
             if case == "mcp-timeout":
                 await asyncio.sleep(0.12)
-                assert not slots.acquire(blocking=False)
-                return proc
-            spawning.set()
-            if case == "failure":
-                raise FileNotFoundError("synthetic driver absent")
-            await release_spawn.wait()
+                assert _slot_held(slots)
+            else:
+                spawning.set()
+                if case == "failure":
+                    raise FileNotFoundError("synthetic driver absent")
+                await release_spawn.wait()
+            proc = await real_spawn(*args, **kwargs)
+            drivers.append(proc)
             return proc
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
         if case == "mcp-timeout":
@@ -393,31 +415,62 @@ def test_real_playwright_transport_spawn_failure_or_late_pipe(page_flow, monkeyp
             monkeypatch.setattr(nav, "_START_SECONDS", 0.02)
             with pytest.raises(TimeoutError):
                 await asyncio.to_thread(navigate_once, "https://fixture.example/station", "viewport")
-            assert proc.closed and slots.acquire(blocking=False)
-            slots.release()
+            # The late driver finished its handshake and was stopped before
+            # the call returned and released the slot.
+            assert len(drivers) == 1 and drivers[0].returncode is not None
+            assert not _slot_held(slots)
             return
         async def owner():
             async with nav.LiveNavigation(flow, handle):
-                pytest.fail("A transport without a handshake cannot launch a browser")
+                pytest.fail("A start interrupted before its handshake cannot launch a browser")
         task = asyncio.create_task(owner())
         await asyncio.wait_for(spawning.wait(), timeout=2)
         if case == "failure":
-            with pytest.raises(FileNotFoundError, match="synthetic driver absent"):
+            # Older releases re-raise the OSError; 1.65+ wrap it in the public
+            # playwright.async_api.Error raised inside the except block, so
+            # the spawn error is its __context__. Either way it must surface.
+            with pytest.raises(Exception) as caught:
                 await task
-        else:
+            spawn_error = caught.value
+            if not isinstance(spawn_error, FileNotFoundError):
+                from playwright.async_api import Error as PlaywrightError
+                assert isinstance(spawn_error, PlaywrightError)
+                spawn_error = spawn_error.__context__
+            assert isinstance(spawn_error, FileNotFoundError)
+            assert "synthetic driver absent" in str(spawn_error)
+            assert not drivers
+        elif case == "cancel":
             task.cancel()
             await asyncio.sleep(0.07)
-            assert not task.done() and not slots.acquire(blocking=False)
+            assert not task.done() and _slot_held(slots)
             release_spawn.set()
             with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=15)
+            assert len(drivers) == 1 and drivers[0].returncode is not None
+        else:
+            # The spawn outlasts the bounded wait: the slot is released and
+            # logged, and the driver that appears afterwards is still stopped.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=2)
-            assert proc.closed
-        assert slots.acquire(blocking=False)
-        slots.release()
+            assert not drivers and not _slot_held(slots) and "did not settle" in caplog.text
+            reapers = list(nav._REAPERS)
+            assert reapers
+            release_spawn.set()
+            await asyncio.wait_for(asyncio.gather(*reapers), timeout=15)
+            assert len(drivers) == 1 and drivers[0].returncode is not None
+            assert "completed after" in caplog.text
+        assert not _slot_held(slots)
     try:
         asyncio.run(run())
     finally:
         flow.close()
+        for proc in drivers:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
 
 
 @pytest.mark.skipif(os.environ.get("SIFTFETCH_BROWSER_TESTS") != "1",

@@ -30,6 +30,7 @@ Fail closed for matched tools (the policy cannot load -> deny); unmatched
 tools exit 0 silently. `--deny` (Codex) turns every ask into deny: Codex has
 no ask tier.
 """
+import ast
 import base64
 import fnmatch
 import glob
@@ -54,6 +55,137 @@ _SHELL_NETWORK = re.compile(
 # with the Read tool is left to the owner's settings deny rules. The engine
 # code is not matched here so agents can still run its tests.
 _POLICY_PATHS = re.compile(r"(?<![\w-])\.siftfetch(?![\w-])|SIFTFETCH_HOME", re.IGNORECASE)
+# What a command operand may not name: the folder name, or the variable as a
+# whole word (a test called test_siftfetch_home_x is another name).
+_POLICY_NAME = re.compile(r"(?<![\w-])\.siftfetch(?![\w-])|(?<!\w)SIFTFETCH_HOME(?!\w)", re.IGNORECASE)
+# PowerShell assignments to the variable; _segments keeps only their value.
+_POLICY_ASSIGN = re.compile(r"\$\{?(?:env:)?SIFTFETCH_HOME\}?\s*=", re.IGNORECASE)
+# Writers and filters that only store or show piped text, never run it.
+_TEXT_SINKS = {"out-file", "set-content", "add-content", "sc", "ac", "tee", "tee-object",
+               "out-null", "out-string", "out-host", "sort", "sort-object", "more", "head",
+               "tail", "wc", "clip"}
+_ECHOES = {"echo", "printf", "write-output", "write-host"}
+_GIT_MESSAGE_VERBS = {"commit", "tag", "merge", "stash", "notes"}
+_GIT_GREP_VALUES = {"-A", "-B", "-C", "-m", "-f", "--file", "--max-count", "--max-depth",
+                    "--threads", "--context", "--after-context", "--before-context"}
+_CONTENT_SWITCHES = {"-nonewline", "-force", "-passthru", "-whatif", "-confirm",
+                     "-asbytestream", "-verbose", "-debug"}
+
+
+def _inert_text(token: str) -> bool:
+    """A whole-token quoted string that no shell expands: nothing in it can run
+    or become a path. Double quotes expand $ and backticks; cmd expands %X%."""
+    if len(token) < 2 or token[0] not in _QUOTES or token[-1] != token[0] or token[0] in token[1:-1]:
+        return False
+    body = token[1:-1]
+    if re.search(r"%\w+%|!\w+!", body):
+        return False
+    return token[0] == "'" or not re.search(r"[$`]", body)
+
+
+def _inert_pattern(token: str) -> bool:
+    """A search pattern that stays one word: quoted inert text, or a bare word
+    without expansion, globbing or brace characters."""
+    if token[:1] in _QUOTES:
+        return _inert_text(token)
+    return not re.search(r"[$`*?\[\]{}()%!<>|;&'\"]", token)
+
+
+def _pipes_only_to_text(command: str) -> bool:
+    """Every unquoted pipe in the command feeds a plain text sink."""
+    quoted = _quoted_positions(command)
+    for i, char in enumerate(command):
+        if char != "|" or i in quoted or (i and command[i - 1] == ">"):
+            continue
+        consumer = next(_segments(command[i + 1:]), "")
+        words = _tokens(consumer)
+        if not words or _verb(words[0]) not in _TEXT_SINKS or re.search(r"[(`]", consumer):
+            return False
+    return True
+
+
+def _prose_indexes(words: list[str], text_pipes: bool) -> set[int]:
+    """Word positions that are message text for a text-only command, not
+    operands: echo-family text piped only to text sinks (unpiped echo text is
+    already removed by _policy_command_view), git commit/tag/merge/stash/notes
+    -m messages, the git grep pattern and Set-Content/Add-Content values. Only
+    inert quoted text qualifies, so substitutions and variables stay checked."""
+    if not words:
+        return set()
+    verb = _verb(words[0])
+    if verb in _ECHOES:
+        if not text_pipes:
+            return set()
+        return {i for i in range(1, len(words))
+                if _inert_text(words[i]) and not re.fullmatch(r"[\d&*]?>{1,2}\|?", words[i - 1])}
+    if verb == "git":
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if words[i] in ("-C", "-c") else 1
+        if i >= len(words):
+            return set()
+        sub = words[i].lower()
+        if sub == "grep":
+            return _git_grep_pattern(words, i + 1)
+        if sub not in _GIT_MESSAGE_VERBS:
+            return set()
+        found = set()
+        for j in range(i + 1, len(words)):
+            if re.fullmatch(r"-[A-Za-z]*m|--message", words[j]) and j + 1 < len(words) and _inert_text(words[j + 1]):
+                found.add(j + 1)
+            attached = re.fullmatch(r"(?:--message=|-m)(.+)", words[j], re.S)
+            if attached and _inert_text(attached[1]):
+                found.add(j)
+        return found
+    if verb in ("set-content", "add-content", "sc", "ac"):
+        return _content_value(words)
+    return set()
+
+
+def _git_grep_pattern(words: list[str], start: int) -> set[int]:
+    """The pattern of git grep: each -e value, else the first positional."""
+    found, i, given = set(), start, False
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            break
+        if word in ("-e", "--regexp"):
+            if i + 1 < len(words) and _inert_pattern(words[i + 1]):
+                found.add(i + 1)
+            given, i = True, i + 2
+            continue
+        if word.startswith("-"):
+            i += 2 if word in _GIT_GREP_VALUES else 1
+            continue
+        if not given and _inert_pattern(word):
+            found.add(i)
+        break
+    return found
+
+
+def _content_value(words: list[str]) -> set[int]:
+    """The -Value text of Set-Content/Add-Content, or the positional value
+    (second positional, first when the path is named). An unknown parameter
+    is taken to consume the next word, which then stays checked."""
+    found, positionals, i = set(), [], 1
+    path_named = any(len(w) >= 3 and ("-path".startswith(w.lower()) or "-literalpath".startswith(w.lower()))
+                     or w.lower() in ("-pspath", "-lp") for w in words[1:])
+    while i < len(words):
+        low = words[i].lower()
+        if low.startswith("-") and len(low) > 1:
+            if low in _CONTENT_SWITCHES:
+                i += 1
+                continue
+            if len(low) >= 3 and "-value".startswith(low) and i + 1 < len(words) and _inert_text(words[i + 1]):
+                found.add(i + 1)
+            i += 2
+            continue
+        positionals.append(i)
+        i += 1
+    index = 0 if path_named else 1
+    if len(positionals) > index and _inert_text(words[positionals[index]]):
+        found.add(positionals[index])
+    return found
 
 
 def _policy_home() -> str:
@@ -63,29 +195,54 @@ def _policy_home() -> str:
     return _resolve(home, os.getcwd())
 
 
-def _names_policy(command: str, cwd: str, depth: int = 0) -> bool:
+def _manifest_folder() -> str:
+    """The security-suite manifest's folder, resolved (settings_source.manifest_path)."""
+    try:
+        from siftfetch import settings_source
+        folder = str(settings_source.manifest_path().parent)
+    except Exception:
+        folder = os.path.join(os.path.expanduser("~"), ".agent-security-suite")
+    return _resolve(folder, os.getcwd())
+
+
+# The manifest decides where SiftFetch reads its settings, so its folder gets
+# the policy folder's protection: _names_policy with folder=_MANIFEST.
+_MANIFEST_NAME = re.compile(r"(?<![\w-])\.agent-security-suite(?![\w-])", re.IGNORECASE)
+
+
+def _names_policy(command: str, cwd: str, depth: int = 0, folder: tuple | None = None) -> bool:
     """The command names the policy folder: the default one, the variable
     that moves it, the folder it was moved to, or a glob or link that leads
-    there."""
-    command = _policy_command_view(command)
-    if depth < 3 and any(_names_policy(inner, cwd, depth + 1) for inner in _nested_commands(command)):
+    there. Message text of a text-only command (see _prose_indexes) is not an
+    operand. folder=(resolved path, name pattern) checks another protected
+    folder the same way, without the policy folder's variable rules."""
+    policy = folder is None
+    quoted = _quoted_positions(command)
+    if policy and any(m.start() not in quoted for m in _POLICY_ASSIGN.finditer(command)):
         return True
-    home = _policy_home()
-    names = {".siftfetch", home.rsplit("/", 1)[-1]}
+    text_pipes = _pipes_only_to_text(command)
+    command = _policy_command_view(command)
+    if depth < 3 and any(_names_policy(inner, cwd, depth + 1, folder) for inner in _nested_commands(command)):
+        return True
+    home, name_pattern = (_policy_home(), _POLICY_NAME) if policy else folder
+    names = {home.rsplit("/", 1)[-1]} | ({".siftfetch"} if policy else set())
     for segment in _segments(command):
-        if depth < 3 and any(_names_policy(inner, cwd, depth + 1) for inner in _nested_commands(segment)):
+        if depth < 3 and any(_names_policy(inner, cwd, depth + 1, folder) for inner in _nested_commands(segment)):
             return True
         words = _tokens(segment)
         if words and _verb(words[0]) in _SEARCHERS:
             operands = []
             _searcher_reads_env(words[1:], lambda value: operands.append(value) and False)
             words = operands
+        else:
+            prose = _prose_indexes(words, text_pipes)
+            words = [word for i, word in enumerate(words) if i not in prose]
         for token in (view for word in words for view in _shell_views(word)):
             token = token.strip(_QUOTES)
             moved = os.environ.get("SIFTFETCH_HOME", "").strip().replace("\\", "/").lower().rstrip("/")
-            if moved and re.search(re.escape(moved) + r"(?![\w.-])", token.replace("\\", "/").lower()):
+            if policy and moved and re.search(re.escape(moved) + r"(?![\w.-])", token.replace("\\", "/").lower()):
                 return True
-            if _POLICY_PATHS.search(token):
+            if name_pattern.search(token):
                 return True
             if _is_switch(token):
                 continue
@@ -173,38 +330,535 @@ def _within(path: str, folder: str) -> bool:
     return path == folder or path.startswith(folder + "/")
 
 
+_LAUNCHER = re.compile(r"siftfetch(?:\.(?:exe|cmd|bat|com|ps1))?", re.IGNORECASE)
+# Commands that run the word after their own options, with the options that
+# take a value. "command -v" only looks a name up.
+_RUN_WRAPPERS = {
+    "env": {"-u", "--unset", "-c", "--chdir"},
+    "command": set(), "exec": {"-a"}, "nohup": set(), "time": {"-f", "-o"},
+    "sudo": {"-u", "-g", "-c", "-d", "-p", "-r", "-t"}, "nice": {"-n"},
+    "call": set(), ".": set(),
+    "start": {"/d", "/node", "/affinity", "-workingdirectory", "-windowstyle", "-verb", "-credential"},
+    "start-process": {"-workingdirectory", "-windowstyle", "-verb", "-credential"},
+    "saps": {"-workingdirectory", "-windowstyle", "-verb", "-credential"},
+}
+# Start-Process switches that take no value and may follow the program.
+_STARTER_SWITCHES = {"-wait", "-nonewwindow", "-passthru", "-usenewenvironment", "-loaduserprofile"}
+
+
+def _runs_siftfetch(word: str, has_args: bool) -> bool:
+    """The command word runs the SiftFetch CLI: the bare name (any quoting or
+    escaping a shell removes), or a path whose last part is the launcher. A path
+    ending in an extensionless "siftfetch" may be a folder of that name, which
+    runs nothing; it counts as the launcher when arguments follow."""
+    for view in _shell_views(word):
+        parts = re.split(r"[\\/]", view.strip(_QUOTES))
+        folder = len(parts) > 1 and parts[-1] == ""
+        name = (parts[-2] if folder else parts[-1]).rstrip(". ")
+        if not _LAUNCHER.fullmatch(name):
+            continue
+        if len(parts) == 1 or (name.lower() != "siftfetch" and not folder) or has_args:
+            return True
+    return False
+
+
+def _command_words(words: list[str]) -> list[str]:
+    """The command and its arguments, after VAR=value prefixes and wrappers
+    such as env, command, exec, sudo, start and Start-Process."""
+    for _ in range(6):
+        while words and re.fullmatch(r"[A-Za-z_]\w*=.*", words[0], re.S):
+            words = words[1:]
+        if not words or _verb(words[0]) not in _RUN_WRAPPERS:
+            return words
+        verb, takes = _verb(words[0]), _RUN_WRAPPERS[_verb(words[0])]
+        starter = verb in ("start", "start-process", "saps")
+        i, program, args = 1, None, []
+        while i < len(words):
+            word, low = words[i], words[i].lower()
+            if verb == "command" and word in ("-v", "-V"):
+                return []
+            if verb == "env" and low in ("-s", "--split-string"):
+                # env -S "siftfetch configure" splits its value into the command.
+                words = words[:i] + _tokens(" ".join(words[i + 1:i + 2]).strip(_QUOTES)) + words[i + 2:]
+                continue
+            if low in takes or starter and len(low) >= 3 and any(t.startswith(low) for t in takes):
+                i += 2
+                continue
+            if starter and len(low) >= 4 and ("-argumentlist".startswith(low) or low == "-args"):
+                rest = []
+                for item in words[i + 1:]:
+                    if re.fullmatch(r"-[A-Za-z]+", item):
+                        break
+                    rest.append(item)
+                args += [part for item in rest if item != ","
+                         for part in _tokens(item.strip(",").strip(_QUOTES))]
+                break
+            if word == "--":
+                i += 1
+                break
+            if starter and word in ('""', "''"):
+                i += 1
+                continue
+            if starter and program is not None and low not in _STARTER_SWITCHES:
+                # After the program, a word the starter does not take is the
+                # program's argument: start passes it on, and --apply must not vanish.
+                args.append(word)
+                i += 1
+                continue
+            if (low.startswith("-") and len(low) > 1 or starter and re.fullmatch(r"/\w+", word)
+                    or verb in ("env", "sudo") and re.fullmatch(r"[A-Za-z_]\w*=.*", word, re.S)):
+                i += 1
+                continue
+            if not starter:
+                break
+            if program is None:
+                program = word
+            else:
+                args.append(word)
+            i += 1
+        if starter:
+            return [program, *args] if program else []
+        words = words[i:]
+    return words
+
+
+# Launchers: programs that run a command given as their arguments, beyond the
+# wrappers _command_words strips. Each entry is (options that take a value, the
+# positional words before the command, mode). Modes: "list" runs the words as
+# a command; "runtime" also appends arguments of its own at run time (xargs,
+# parallel), so the command's arguments are unknown; "text" runs its arguments
+# as one command line (eval, watch).
+_UV_OPTIONS = {"--with", "--with-editable", "--with-requirements", "--python", "-p", "--from", "--directory",
+               "--project", "--package", "--env-file", "--extra", "--group", "--only-group", "--no-group",
+               "--index", "--index-url", "--extra-index-url", "--cache-dir", "--config-file", "--color", "-w"}
+_LAUNCHERS = {
+    "timeout": ({"-s", "--signal", "-k", "--kill-after"}, 1, "list"),
+    "ionice": ({"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}, 0, "list"),
+    "stdbuf": ({"-i", "--input", "-o", "--output", "-e", "--error"}, 0, "list"),
+    "setsid": (set(), 0, "list"), "builtin": (set(), 0, "list"), "unbuffer": (set(), 0, "list"),
+    "doas": ({"-u", "-C"}, 0, "list"),
+    "taskset": (set(), 1, "list"), "chrt": (set(), 1, "list"),
+    "flock": ({"-w", "--wait", "--timeout", "-E", "--conflict-exit-code", "-c", "--command"}, 1, "list"),
+    "uvx": (_UV_OPTIONS, 0, "list"),
+    "xargs": ({"-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args", "-P",
+               "--max-procs", "-s", "--max-chars", "--process-slot-var", "--replace", "--max-lines"}, 0, "runtime"),
+    "parallel": ({"-j", "--jobs", "-S", "--sshlogin", "--delay", "--timeout", "--joblog", "-a", "--arg-file"},
+                 0, "runtime"),
+    "watch": ({"-n", "--interval", "-q", "--equexit"}, 0, "text"),
+    "eval": (set(), 0, "text"),
+}
+# Runners whose "run" subcommand (uv also "tool run") runs the command after it.
+_RUN_SUBCOMMANDS = {
+    "uv": _UV_OPTIONS, "pipx": {"--spec", "--python", "--pip-args", "--index-url"},
+    "poetry": {"-C", "--directory", "-P", "--project"},
+    "hatch": {"-e", "--env", "-p", "--project", "--data-dir", "--cache-dir", "--color"},
+    "pdm": {"-p", "--project"},
+    "conda": {"-n", "--name", "-p", "--prefix", "--cwd"}, "mamba": {"-n", "--name", "-p", "--prefix", "--cwd"},
+    "micromamba": {"-n", "--name", "-p", "--prefix", "--cwd"},
+}
+# Options whose value is a whole command line: su -c, runuser -c, script -c, flock -c.
+_STRING_COMMANDS = {"su": {"-c", "--command"}, "runuser": {"-c", "--command"}, "script": {"-c", "--command"},
+                    "flock": {"-c", "--command"}}
+_FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
+# Stands for the arguments xargs or parallel add at run time; no grammar accepts it.
+_RUNTIME = "<arguments added at run time>"
+
+
+def _launch_starts(words: list[str], takes: set, leading: int) -> list[int]:
+    """Where the launched command may start: after the launcher's options and
+    its leading positional words. An option this table does not know may take a
+    value, so the word after the first candidate is a candidate too (when unsure,
+    both are checked)."""
+    i, seen, unsure, options = 0, 0, False, True
+    while i < len(words):
+        word = words[i]
+        if options and word == "--":
+            options, unsure, i = False, False, i + 1
+            continue
+        if options and len(word) > 1 and word[0] == "-":
+            name, eq, _ = word.partition("=")
+            key = name if re.fullmatch(r"-\w", name) else name.lower()
+            if eq or key in takes:
+                i += 1 if eq else 2
+                unsure = False
+            elif re.fullmatch(r"-\w.+", name) and name[:2] in takes:
+                i, unsure = i + 1, False  # a short option with its value attached: -oL, -I{}
+            else:
+                i, unsure = i + 1, True
+            continue
+        if seen < leading:
+            seen, unsure, i = seen + 1, False, i + 1
+            continue
+        if unsure and i + 1 < len(words):
+            return [i] + [i + 1 + s for s in _launch_starts(words[i + 1:], takes, 0)]
+        return [i]
+    return []
+
+
+def _unquoted(text: str) -> str:
+    text = text.strip()
+    return text[1:-1] if len(text) >= 2 and text[0] == text[-1] and text[0] in _QUOTES else text
+
+
+def _launched(words: list[str]) -> tuple[list[list[str]], list[str]]:
+    """The commands a launcher in words[0] runs: word lists, and command lines
+    (eval, watch, -c strings) to be read as whole commands."""
+    verb, rest = _verb(words[0]), words[1:]
+    lists, texts = [], []
+    if verb in _STRING_COMMANDS:
+        texts += [_unquoted(rest[k + 1]) for k, w in enumerate(rest[:-1]) if w.lower() in _STRING_COMMANDS[verb]]
+    if verb == "find":
+        for k, word in enumerate(rest):
+            if word.lower() in _FIND_RUNS:
+                end = next((j for j in range(k + 1, len(rest)) if rest[j] in (";", "\\;", "+", "\\")), len(rest))
+                lists.append(rest[k + 1:end])
+        return lists, texts
+    if verb in _RUN_SUBCOMMANDS:
+        takes = _RUN_SUBCOMMANDS[verb]
+        starts = _launch_starts(rest, takes, 0)
+        head = [w.lower() for w in rest[starts[0]:starts[0] + 2]] if starts else []
+        if head[:1] == ["run"]:
+            rest = rest[starts[0] + 1:]
+        elif verb == "uv" and head == ["tool", "run"]:
+            rest = rest[starts[0] + 2:]
+        else:
+            return lists, texts
+        spec = (takes, 0, "list")
+    elif verb in _LAUNCHERS:
+        spec = _LAUNCHERS[verb]
+    else:
+        return lists, texts
+    takes, leading, mode = spec
+    for start in _launch_starts(rest, takes, leading):
+        command = rest[start:]
+        if verb == "parallel":
+            command = command[:next((j for j, w in enumerate(command) if w.startswith(":::")), len(command))]
+        if not command:
+            continue
+        if mode == "text":
+            texts.append(_unquoted(" ".join(command)))
+        else:
+            lists.append(command + [_RUNTIME] if mode == "runtime" else command)
+    return lists, texts
+
+
+def _command_starts(words: list[str]) -> tuple[list[list[str]], list[str]]:
+    """Every command a segment runs: the segment itself after VAR=value
+    prefixes and wrappers (_command_words), then what each launcher in it runs
+    (_launched), recursively. Returns word lists and whole command lines."""
+    found, texts, todo = [], [], [words]
+    while todo and len(found) < 32:
+        current = _command_words(todo.pop())
+        if not current:
+            continue
+        found.append(current)
+        lists, more = _launched(current)
+        todo += lists
+        texts += more
+    return found, texts
+
+
+def _segment_words(segment: str) -> list[str]:
+    """A segment's words without the grouping around it: a leading ( $( @( or {,
+    and the closing } or ) a block split at ; leaves behind. A bare $name is a
+    variable, not a command."""
+    words = _tokens(re.sub(r"^(?:\s+|[@$]?\()+", "", segment))
+    while words and words[0] == "{":
+        words = words[1:]
+    while words and words[-1] in ("}", ")"):
+        words = words[:-1]
+    return words
+
+
+def _script_blocks(command: str):
+    """The text inside each unquoted { } block: PowerShell script blocks
+    (Start-Job, Invoke-Command, ForEach-Object, & { }), shell groups and
+    function bodies. ${name} variables and @{ } hash tables are not blocks."""
+    quote, stack = None, []
+    for i, char in enumerate(command):
+        if char in _QUOTES:
+            quote = None if quote == char else quote or char
+            continue
+        if quote:
+            continue
+        if char == "{":
+            stack.append(i if not (i and command[i - 1] in "$@") else None)
+        elif char == "}" and stack:
+            start = stack.pop()
+            if start is not None and command[start + 1:i].strip():
+                yield command[start + 1:i].strip()
+
+
+# Literal pieces a shell joins before running: 'sift'+'fetch' and ('siftfetch').
+_CONCAT = re.compile(r"(['\"])\s*\+\s*\1")
+_PAREN_LITERAL = re.compile(r"\(\s*('[^'\n]*'|\"[^\"\n]*\")\s*\)")
+
+
+def _literal_joined(command: str) -> str:
+    """The command with statically visible string concatenation joined."""
+    return _PAREN_LITERAL.sub(r"\1", _CONCAT.sub("", command))
+
+
+def _launched_commands(command: str):
+    """Command text run as its own command: nested shells and substitutions,
+    and script blocks."""
+    yield from _nested_commands(command)
+    yield from _script_blocks(command)
+
+
+def _module_args(tokens: list[str]) -> list[str] | None:
+    """The CLI arguments when the words run -m siftfetch (any interpreter), else None."""
+    python = re.fullmatch(r"(?:python|pythonw|py)[\w.]*", _verb(tokens[0]))
+    modules = ('siftfetch', 'siftfetch.cli', 'siftfetch.__main__')
+    i = 1
+    while i < len(tokens):
+        attached = re.fullmatch(r"-[A-Za-z]*m(\S+)", tokens[i]) if python else None
+        if attached:
+            return tokens[i + 1:] if attached[1] in modules else None
+        if tokens[i] == '-m' or python and re.fullmatch(r"-[A-Za-z]*m", tokens[i]):
+            return tokens[i + 2:] if i + 1 < len(tokens) and tokens[i + 1] in modules else None
+        if tokens[i] in ('-c', '--') or not tokens[i].startswith('-'):
+            return None
+        i += 2 if tokens[i] in ('-W', '-X', '--check-hash-based-pycs') else 1
+    return None
+
+
+def _argv_denied(args: list[str]) -> bool:
+    try:
+        from siftfetch.management import management_argv_allowed
+        return not management_argv_allowed(args)
+    except Exception:
+        return True
+
+
+# Inline Python that imports the CLI or management module and runs a command
+# or a writer. cli.main(["settings"]) is left to _settings_window_denied, which
+# names the window in its denial.
+_CLI_IMPORT = re.compile(r"siftfetch\s*\.\s*(?:cli|management|__main__)\b"
+                         r"|\bfrom\s+siftfetch\s+import\b[^\n;]*\b(?:cli|management)\b")
+_CLI_MAIN = re.compile(r"\bmain\s*\(\s*(\[[^\]]*\])?")
+_MANAGEMENT_WRITE = re.compile(r"\b(?:tighten|loosen|atomic_write|open_editor|adopt_legacy|edit_toml|policy_plan|"
+                               r"configure|install|uninstall|uninstall_write|setup|initialize|level_change)\s*\(")
+
+
+def _runs_management_code(text: str) -> bool:
+    if not _CLI_IMPORT.search(text):
+        return False
+    for match in _CLI_MAIN.finditer(text):
+        try:
+            argv = ast.literal_eval(match[1]) if match[1] else None
+        except (ValueError, SyntaxError):
+            return True
+        if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            return True
+        if argv[:1] != ["settings"] and _argv_denied(argv):
+            return True
+    return bool(_MANAGEMENT_WRITE.search(text))
+
+
 def _management_command_denied(command: str, depth: int = 0) -> bool:
-    """Recognize management invocations in executable positions, not prose."""
-    command = _policy_command_view(command)
+    """Recognize management invocations in executable positions, not prose:
+    the siftfetch command or launcher (see _runs_siftfetch), or an interpreter
+    running -m siftfetch, wherever it lands in command position: after VAR=value
+    prefixes and wrappers, after any launcher (_LAUNCHERS, find -exec, uv run
+    and the other runners), inside nested shells and script blocks. Inline
+    Python that runs the CLI or a management writer counts too."""
+    text_pipes = _pipes_only_to_text(command)
+    command = _literal_joined(_policy_command_view(command))
     if depth < 3 and any(_management_command_denied(inner, depth + 1)
-                         for inner in _nested_commands(command)):
+                         for inner in _launched_commands(command)):
         return True
     for segment in _segments(command):
-        tokens = [token.strip('"\'') for token in _tokens(segment.lstrip('($ '))]
-        if not tokens:
+        raw = _segment_words(segment)
+        if not raw:
             continue
-        verb = _verb(tokens[0])
-        args = None
-        if verb == 'siftfetch':
-            args = tokens[1:]
-        elif verb not in ('echo', 'printf', 'write-output', 'write-host', 'rg', 'grep', 'git', 'cat', 'tee'):
-            i = 1
-            while i < len(tokens):
-                if tokens[i] == '-m':
-                    if i + 1 < len(tokens) and tokens[i + 1] in ('siftfetch', 'siftfetch.cli'):
-                        args = tokens[i + 2:]
-                    break
-                if tokens[i] in ('-c', '--') or not tokens[i].startswith('-'):
-                    break
-                i += 2 if tokens[i] in ('-W', '-X', '--check-hash-based-pycs') else 1
-        if args is not None:
-            try:
-                from siftfetch.management import management_argv_allowed
-                if not management_argv_allowed(args):
-                    return True
-            except Exception:
+        starts, texts = _command_starts(raw)
+        if depth < 3 and any(_management_command_denied(text, depth + 1) for text in texts):
+            return True
+        for words in starts:
+            tokens = [token.strip('"\'') for token in words]
+            if _verb(tokens[0]) in _TEXT_VERBS:
+                continue
+            args = tokens[1:] if _runs_siftfetch(words[0], len(words) > 1) else _module_args(tokens)
+            if args is not None and _argv_denied(args):
                 return True
+        if _INLINE_PYTHON.search(segment) and _verb(raw[0]) not in _TEXT_VERBS:
+            prose = _prose_indexes(raw, text_pipes)
+            if _runs_management_code(" ".join(w for i, w in enumerate(raw) if i not in prose)):
+                return True
+    return bool(_STDIN_PYTHON.search(command) and _runs_management_code(command))
+
+
+# The settings window is the owner's: agents may not start it or call its
+# server, whatever arguments they pass. "siftfetch settings" is already outside
+# management_argv_allowed; these are the routes that do not go through it.
+_SETTINGS_LAUNCHER = re.compile(r"siftfetch-settings(?:-script\.pyw?|\.(?:exe|cmd|bat|com|ps1|pyw?))?",
+                                re.IGNORECASE)
+_SETTINGS_MODULE = re.compile(r"(?<![\w.-])-[A-Za-z]*m[\s,]*siftfetch\.settings_ui(?:\.__main__)?(?![\w.])")
+# The "SiftFetch Settings" shortcut the window installs (.lnk, .app, .desktop)
+# and its launcher's name, in any command that is not text-only: opening it
+# through start, explorer shell:, Invoke-Item, open -a or gtk-launch starts
+# the window. Module paths such as siftfetch/settings_ui.py do not match.
+_SETTINGS_SHORTCUT = re.compile(r"siftfetch(?:\s|\\\s|%20)+settings(?![\w-])|siftfetch-settings\.(?:lnk|app|desktop|command)"
+                                r"(?![\w])", re.IGNORECASE)
+# The double-click starters in a checkout's root ("SiftFetch Settings.cmd" and
+# ".command"). _SETTINGS_SHORTCUT already matches their names; these add what
+# it cannot see: a glob a shell expands to a starter, the 8.3 short name cmd.exe
+# accepts (SIFTFE~1.CMD), and a reader piping a starter's text into a shell.
+_CHECKOUT_STARTERS = ("siftfetch settings.cmd", "siftfetch settings.command")
+_STARTER_SHORT_NAME = re.compile(r"siftfe~\d", re.IGNORECASE)
+# Programs that open, run or source an operand; a starter operand starts the window.
+_STARTER_OPENERS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "call", "source", ".", "pwsh",
+                    "powershell", "wsl", "osascript"}
+# Readers that only show or list a file. A starter named exactly, in a command
+# with no pipe, redirect, substitution or variable, may be read or listed.
+_STARTER_READERS = {"type", "get-content", "gc", "ls", "dir", "get-childitem", "gci", "test-path",
+                    "get-item", "gi", "head", "tail", "wc", "stat", "file"}
+_STARTER_READ_UNSAFE = re.compile(r"[|&;<>()$`{}\n^%!*?\[\]]")
+# A starter's exact file name, ending the word.
+_STARTER_EXACT = re.compile(r"siftfetch(?:\s|\\\s)+settings\.(?:cmd|command)(?=$|[\s'\"])", re.IGNORECASE)
+# Pipe consumers that only filter or show text; any other consumer of a
+# starter's text (sh, cmd, iex, python, xargs) could run it.
+_STARTER_PIPE_SINKS = {"out-file", "out-null", "out-string", "out-host", "sort", "sort-object", "more", "head",
+                       "tail", "wc", "grep", "egrep", "rg", "findstr", "select-string", "sls", "less",
+                       "measure-object", "measure", "format-hex", "fhx"}
+# Inline Python that imports the window, or the model's plan/apply, to run it.
+_SETTINGS_IMPORT =re.compile(r"siftfetch\s*\.\s*settings_ui\b|\bimport\b[^\n;]*\bsettings_ui\b")
+_MODEL_IMPORT = re.compile(r"siftfetch\s*\.\s*settings_model\b|\bimport\b[^\n;]*\bsettings_model\b")
+_MODEL_WRITE = re.compile(r"\b(?:apply|plan|Session)\b")
+_CLI_SETTINGS = re.compile(r"\bmain\s*\(\s*\[\s*['\"]settings['\"]")
+# python -c CODE, or python - reading code from a heredoc or a pipe.
+_INLINE_PYTHON = re.compile(r"(?<![\w-])(?:python|pythonw|py)[\w.]*['\"]?(?:\s+-[\w.]+)*\s+-c?(?:\s|$|['\"])",
+                            re.IGNORECASE)
+_STDIN_PYTHON = re.compile(r"(?<![\w-])(?:python|pythonw|py)[\w.]*['\"]?(?:\s+-[\w.]+)*\s+-(?:\s|$)",
+                           re.IGNORECASE)
+# The server's per-launch session header. No other program sends it, so a
+# fetch carrying it is a call to the window, while ordinary local development
+# servers on any port and path stay reachable.
+_SETTINGS_HEADER = re.compile(r"x-siftfetch-session", re.IGNORECASE)
+_LOCAL_TARGET = re.compile(r"127\.\d+\.\d+\.\d+|localhost|\[?::1\]?|/api/", re.IGNORECASE)
+# Programs that run an operand named after the launcher.
+_SETTINGS_RUNNERS = {"uvx", "uv", "pipx", "invoke-item", "ii", "explorer", "rundll32", "start-job", "start",
+                     "open", "xdg-open", "gtk-launch", "gio", "kioclient", "kioclient5", "kde-open", "kde-open5"}
+_TEXT_VERBS = {"echo", "printf", "write-output", "write-host", "rg", "grep", "egrep",
+               "findstr", "select-string", "sls", "git", "cat", "tee"}
+
+_SETTINGS_DENIAL = ("Blocked by privacy policy (management_command). The SiftFetch settings window is the "
+                    "owner's: agents may not start it or call its server. Owner: run siftfetch settings yourself.")
+
+
+def _names_settings_launcher(word: str) -> bool:
+    """The word's last path part is the siftfetch-settings launcher, in any
+    quoting or escaping a shell removes. Unlike the CLI launcher, it acts with no
+    arguments, so a bare path counts."""
+    for view in _shell_views(word):
+        parts = [p for p in re.split(r"[\\/]", view.strip(_QUOTES)) if p]
+        if parts and _SETTINGS_LAUNCHER.fullmatch(parts[-1].rstrip(". ")):
+            return True
     return False
+
+
+def _names_starter(word: str) -> bool:
+    """The word's last path part is a checkout starter: by name in any case
+    (a trailing dot or space is dropped, as Windows does), by its 8.3 short
+    name, or as a glob a shell could expand to one."""
+    for view in _shell_views(word):
+        part = _basename(view).rstrip(". ").lower()
+        if part in _CHECKOUT_STARTERS or _STARTER_SHORT_NAME.match(part):
+            return True
+        if re.search(r"[*?\[]", part) and any(fnmatch.fnmatchcase(name, part) for name in _CHECKOUT_STARTERS):
+            return True
+    return False
+
+
+def _reads_starter_only(command: str, verb: str, text: str) -> bool:
+    """A plain reader or lister in which every settings name is a starter named
+    exactly; nothing in the command can run what it reads."""
+    if verb not in _STARTER_READERS or _STARTER_READ_UNSAFE.search(command):
+        return False
+    for view in (text, *_shell_views(text)):
+        rest = _STARTER_EXACT.sub(" ", view)
+        if _SETTINGS_SHORTCUT.search(rest) or _STARTER_SHORT_NAME.search(rest):
+            return False
+    return True
+
+
+def _pipes_starter_text(command: str) -> bool:
+    """A command naming a starter whose output is piped to anything but a text
+    filter: cat 'SiftFetch Settings.command' | sh runs the starter."""
+    named = any(_SETTINGS_SHORTCUT.search(view) or _STARTER_SHORT_NAME.search(view) for view in _shell_views(command))
+    if not named and not any(_names_starter(word) for word in _tokens(command)):
+        return False
+    quoted = _quoted_positions(command)
+    for i, char in enumerate(command):
+        if char != "|" or i in quoted or (i and command[i - 1] == ">"):
+            continue
+        words = _tokens(next(_segments(command[i + 1:]), ""))
+        if not words or _verb(words[0]) not in _STARTER_PIPE_SINKS:
+            return True
+    return False
+
+
+def _settings_window_denied(command: str, depth: int = 0) -> bool:
+    """Recognize the ways to start the settings window, or call it, that the
+    management grammar does not see: the siftfetch-settings launcher in command
+    position (after wrappers, launchers and runners such as uvx or Invoke-Item,
+    inside nested shells and script blocks), -m siftfetch.settings_ui under any
+    interpreter, inline Python importing it or the model's plan/apply, and
+    fetches carrying the session header, also when its name is split by quoting
+    or built from literal pieces. Message text of text-only commands is prose."""
+    # Before the policy view, which turns pipes into line breaks.
+    if _pipes_starter_text(_literal_joined(command)):
+        return True
+    command = _literal_joined(_policy_command_view(command))
+    if depth < 3 and any(_settings_window_denied(inner, depth + 1) for inner in _launched_commands(command)):
+        return True
+    text_pipes = _pipes_only_to_text(command)
+    inline = bool(_INLINE_PYTHON.search(command))
+    for segment in _segments(command):
+        raw = _segment_words(segment)
+        if not raw:
+            continue
+        starts, texts = _command_starts(raw)
+        if depth < 3 and any(_settings_window_denied(text, depth + 1) for text in texts):
+            return True
+        if any(_names_settings_launcher(words[0]) or _names_starter(words[0]) for words in starts):
+            return True
+        words = starts[0] if starts else []
+        if not words:
+            continue
+        verb = _verb(words[0])
+        if verb in _TEXT_VERBS or _verb(raw[0]) in _TEXT_VERBS:
+            continue
+        prose = _prose_indexes(raw, text_pipes)
+        live = [word for i, word in enumerate(raw) if i not in prose]
+        text = " ".join(live)
+        if any(_SETTINGS_MODULE.search(view) for view in _shell_views(text)):
+            return True
+        if not _reads_starter_only(command, verb, text) and any(
+                _SETTINGS_SHORTCUT.search(view) or _STARTER_SHORT_NAME.search(view)
+                for view in (text, *_shell_views(text))):
+            return True
+        python = re.fullmatch(r"(?:python|pythonw|py)[\w.]*", verb)
+        if (python or verb in _SETTINGS_RUNNERS) and any(_names_settings_launcher(w) for w in words[1:]):
+            return True
+        if (python or verb in _SETTINGS_RUNNERS or verb in _STARTER_OPENERS) and any(
+                _names_starter(w) for w in words[1:]):
+            return True
+        header = _SETTINGS_HEADER.search(text) or any(
+            _SETTINGS_HEADER.search(view) for word in live for view in _shell_views(word))
+        if header and _LOCAL_TARGET.search(command):
+            return True
+        if inline and _runs_window_code(text):
+            return True
+    # Code on standard input (a heredoc or a piped here-string) spans lines the
+    # loop above sees one at a time, so the whole command is read as the code.
+    return bool(_STDIN_PYTHON.search(command) and _runs_window_code(command))
+
+
+def _runs_window_code(text: str) -> bool:
+    return bool(_SETTINGS_IMPORT.search(text) or _CLI_SETTINGS.search(text)
+                or _MODEL_IMPORT.search(text) and _MODEL_WRITE.search(text))
 
 # Shell access to dotenv files. Reading a file puts its contents in the model
 # context, which is itself a disclosure; settings Read() deny rules cover the
@@ -571,6 +1225,13 @@ def _recursive_read(command: str, cwd: str, depth: int = 0, check_env: bool = Tr
                 return "UNC paths can't be checked; use the drive-letter path"
             if _within(home, root) and not any(fnmatch.fnmatchcase(home.rsplit("/", 1)[-1], p) for p in excludes):
                 return _TAMPER + " Exclude the policy folder from the recursive search."
+            manifest = _manifest_folder()
+            if _within(manifest, root) and not any(fnmatch.fnmatchcase(manifest.rsplit("/", 1)[-1], p)
+                                                   for p in excludes):
+                return _MANIFEST_TAMPER + " Exclude that folder from the recursive search."
+            data = _data_home()
+            if _within(data, root) and _log_files_exist(data):
+                return _LOG_DENIAL + " Search a folder that does not hold the log."
             if excluded or not check_env:
                 continue
             stack, entries = [(scan_root, 0)], 0
@@ -646,12 +1307,15 @@ _BUILTIN_LOCK = (".codex/hooks.json", ".claude.json", ".claude/settings.json", "
 
 
 def _lock_state() -> tuple[list[str], str | None]:
-    """Locked paths, and the reason the lock state is unknown, if it is."""
+    """Locked paths, and the reason the lock state is unknown, if it is. While
+    the lock is on (or its state is unknown) the security-suite manifest's
+    folder is locked too; the policy_protected rule already refuses it always."""
     try:
         from siftfetch import egress_policy
-        return egress_policy.guard_lock_state()
+        locked, problem = egress_policy.guard_lock_state()
     except Exception:
-        return list(_BUILTIN_LOCK), "the policy engine would not load"
+        locked, problem = list(_BUILTIN_LOCK), "the policy engine would not load"
+    return (list(locked) + [_manifest_folder() + "/"] if locked else locked), problem
 
 
 # Paths are resolved, not matched as text: the hook follows cd and
@@ -766,7 +1430,10 @@ def _is_ancestor(path: str, locked: list[str]) -> str | None:
         return None
     for entry in locked:
         if re.match(r"^(?:[a-z]:)?/", entry):
-            if entry.rstrip("/").startswith(path + "/"):
+            # The manifest folder, which the lock adds itself, counts like the
+            # built-in entries: only while it exists. Owner-listed paths always count.
+            if entry.rstrip("/").startswith(path + "/") and (
+                    entry.rstrip("/") != _manifest_folder() or os.path.exists(entry.rstrip("/"))):
                 return entry
             continue
         parts = entry.rstrip("/").split("/")
@@ -1018,6 +1685,217 @@ _TAMPER_EDIT = (
     "Blocked by privacy policy (policy_protected). Agents may not change the egress "
     "policy files; ask the owner to make policy changes."
 )
+_MANIFEST_TAMPER = (
+    "Blocked by privacy policy (policy_protected). Agents may not read or change the "
+    "security-suite manifest folder (~/.agent-security-suite), which decides where "
+    "SiftFetch reads its settings; ask the owner."
+)
+
+
+def _manifest_denied(command: str, cwd: str) -> bool:
+    return _names_policy(command, cwd, folder=(_manifest_folder(), _MANIFEST_NAME))
+
+
+def _edit_target_protected(target: str, cwd: str) -> str | None:
+    """The denial for an edit-tool or patch path inside the policy folder or
+    the manifest folder, or on a detection log file, else None."""
+    candidates = _candidates(target, cwd)
+    if any(_within(p, _policy_home()) for p in candidates):
+        return _TAMPER_EDIT
+    if any(_within(p, _manifest_folder()) for p in candidates):
+        return _MANIFEST_TAMPER
+    if _LOG_NAME.search(target) or any(_is_log_path(p) for p in candidates):
+        return _LOG_DENIAL
+    return None
+
+
+# --- the detection log (D-25) ---------------------------------------------------
+# The sightings files in the data folder hold captured attack text and are not
+# for agents: shell commands that name them (any rotation name, any folder),
+# globs that reach them, and copies, moves, deletes, archives, recursive reads
+# and content pipes of the folder that holds them are denied, and so are edit
+# tools on them. Listing the folder, and its other files, stay allowed. The
+# review command is allowed only in its text-free form (_review_denied).
+_LOG_NAME = re.compile(r"(?<![\w-])sightings(?:[.-][\w.-]*)?\.jsonl(?![\w.-])", re.IGNORECASE)
+_LOG_SAMPLES = ("sightings.jsonl", "sightings.1.jsonl", "sightings-2026-01-01.jsonl", "sightings-retention.jsonl")
+# Verbs that only list or enter a folder, never read its files' contents.
+_LOG_LISTING = {"ls", "dir", "get-childitem", "gci", "cd", "chdir", "pushd", "popd", "sl", "set-location",
+                "push-location", "test-path", "resolve-path", "get-item", "gi", "stat", "du", "tree", "explorer",
+                "start", "ii", "invoke-item", "open", "xdg-open", "echo", "printf", "write-output", "write-host"}
+# Verbs that copy, move, delete or archive a whole folder.
+_LOG_TREE = (_TREE_VERBS | _COPY_VERBS | _MOVE_VERBS
+             | {"tar", "zip", "7z", "7za", "compress-archive", "rsync", "scp", "copy-item", "cpi", "xcopy"})
+# Pipe consumers that read or move the files a listing names.
+_LOG_PIPE_READERS = re.compile(r"\|\s*(?:Get-Content|gc|cat|type|Select-String|sls|xargs|ForEach-Object|%|"
+                               r"Copy-Item|cpi|Move-Item|mi|Remove-Item|ri|rm|cp|mv|Compress-Archive|"
+                               r"Import-Csv|Get-FileHash|Format-Hex|fhx)(?![\w-])", re.IGNORECASE)
+_LOG_DENIAL = (
+    "Blocked by privacy policy (detection_log). The SiftFetch sightings log holds captured attack text "
+    "and is not for AI agents: agents may not read, copy, move, delete or edit it. For counts by grade, "
+    "site, goal and day, run: python -m siftfetch.sightings --no-text"
+)
+
+
+def _data_home() -> str:
+    """The data folder (saving.data_dir()), resolved; computed the same way if the engine will not load."""
+    try:
+        from siftfetch import saving
+        folder = str(saving.data_dir())
+    except Exception:
+        moved = os.environ.get("SIFTFETCH_DATA", "").strip()
+        if moved:
+            folder = moved
+        elif sys.platform == "win32":
+            folder = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local"),
+                                  "siftfetch")
+        else:
+            folder = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                                  "siftfetch")
+    return _resolve(folder, os.getcwd())
+
+
+def _is_log_path(path: str) -> bool:
+    """A resolved path that is a sightings file: in the data folder, or by its name anywhere."""
+    return bool(_LOG_NAME.fullmatch(path.rsplit("/", 1)[-1]))
+
+
+def _log_files_exist(data: str) -> bool:
+    try:
+        return any(_LOG_NAME.fullmatch(name) for name in os.listdir(data))
+    except OSError:
+        return False
+
+
+def _names_log(command: str, cwd: str, depth: int = 0) -> bool:
+    """The command reads, copies, moves, deletes or writes a detection log file,
+    or hands the folder that holds them to a tree or content verb. Message text
+    of a text-only command (see _prose_indexes) is not an operand."""
+    data = _data_home()
+    held = _log_files_exist(data)
+    text_pipes = _pipes_only_to_text(command)
+    piped_read = bool(_LOG_PIPE_READERS.search(command))
+    command = _policy_command_view(command)
+    if depth < 3 and any(_names_log(inner, cwd, depth + 1) for inner in _nested_commands(command)):
+        return True
+    for segment in _segments(command):
+        if depth < 3 and any(_names_log(inner, cwd, depth + 1) for inner in _nested_commands(segment)):
+            return True
+        words = _tokens(segment)
+        verb = _verb(words[0]) if words else ""
+        if words and verb in _SEARCHERS:
+            operands = []
+            _searcher_reads_env(words[1:], lambda value: operands.append(value) and False)
+            words = operands
+        else:
+            prose = _prose_indexes(words, text_pipes)
+            words = [word for i, word in enumerate(words) if i not in prose]
+        for token in (view for word in words for view in _shell_views(word)):
+            token = token.strip(_QUOTES)
+            if _LOG_NAME.search(token):
+                return True
+            if _is_switch(token) or token == words[0] and verb not in _SEARCHERS:
+                continue
+            if any(c in token for c in "*?["):
+                head, _, tail = token.replace("\\", "/").rpartition("/")
+                if _resolve(head or ".", cwd) == data and any(fnmatch.fnmatchcase(s, tail.lower())
+                                                              for s in _LOG_SAMPLES):
+                    return True
+            for path in _candidates(token, cwd):
+                if _is_log_path(path):
+                    return True
+                if not held or not _within(data, path):
+                    continue
+                if path == data and (verb not in _LOG_LISTING or piped_read):
+                    return True
+                if verb in _LOG_TREE:
+                    return True
+        cd = _CD.match(segment)
+        if cd:
+            target = re.sub(r"^-(?:Path|LiteralPath)(?:\s+|:)", "", (cd[1] or "~").strip(), flags=re.I)
+            if target and target != "-":
+                cwd = _resolve(target, cwd)
+    return False
+
+
+# The review: python -m siftfetch.sightings, with only these options and
+# literal values, and --no-text among them (or --help alone).
+_REVIEW_NAME = re.compile(r"siftfetch\s*[./\\]+\s*sightings(?![\w-])|\bfrom\s+siftfetch\s+import\b[^\n;]*\bsightings\b"
+                          r"|\bimport_module\s*\(\s*['\"]siftfetch", re.IGNORECASE)
+_REVIEW_VALUES = {"--since", "--by", "--min-grade", "--site", "--category", "--goal", "--limit"}
+_REVIEW_FLAGS = {"--no-text", "--json", "--all"}
+_PYTHON_SAFE_FLAG = re.compile(r"-[IEsSBuOqP]+|-3(?:\.\d+)?|-X|utf8")
+_SHELL_RUNNERS = re.compile(r"\|\s*(?:bash|sh|zsh|dash|pwsh|powershell|cmd|iex|Invoke-Expression|python\w*|py|"
+                            r"xargs|source)(?![\w-])", re.IGNORECASE)
+
+
+def _review_allowed(tokens: list[str]) -> bool:
+    """tokens run exactly the text-free review."""
+    if not re.fullmatch(r"(?:python|pythonw|py)[\w.]*", _verb(tokens[0])):
+        return False
+    i = 1
+    while i < len(tokens) and tokens[i] != "-m":
+        if not _PYTHON_SAFE_FLAG.fullmatch(tokens[i]):
+            return False
+        i += 1
+    if tokens[i + 1:i + 2] != ["siftfetch.sightings"]:
+        return False
+    args = tokens[i + 2:]
+    if args in (["--help"], ["-h"]):
+        return True
+    seen, j = set(), 0
+    while j < len(args):
+        name, eq, value = args[j].partition("=")
+        if name in _REVIEW_FLAGS and not eq:
+            seen.add(name)
+        elif name in _REVIEW_VALUES:
+            if not eq:
+                j += 1
+                value = args[j] if j < len(args) else ""
+            if not re.fullmatch(r"[\w.:-]{1,80}", value) or value.startswith("--"):
+                return False
+        else:
+            return False
+        j += 1
+    return "--no-text" in seen
+
+
+def _review_denied(command: str, depth: int = 0) -> bool:
+    """The command runs the sightings review, or its code, in any form but the
+    exact text-free one. When it cannot tell (variables, wrappers that read
+    input, inline code), it denies."""
+    joined = _literal_joined(command)
+    if not _REVIEW_NAME.search(joined):
+        return False
+    if _SHELL_RUNNERS.search(joined) or _STDIN_PYTHON.search(joined):
+        return True
+    text_pipes = _pipes_only_to_text(joined)
+    view = _policy_command_view(joined)
+    if depth < 3 and any(_review_denied(inner, depth + 1) for inner in _launched_commands(view)):
+        return True
+    for segment in _segments(view):
+        raw = _segment_words(segment)
+        if not raw:
+            continue
+        prose = _prose_indexes(raw, text_pipes)
+        if not _REVIEW_NAME.search(" ".join(w for i, w in enumerate(raw) if i not in prose)):
+            continue
+        starts, texts = _command_starts(raw)
+        if any(_REVIEW_NAME.search(text) for text in texts):
+            return True
+        for words in starts:
+            if not _REVIEW_NAME.search(" ".join(words)):
+                continue
+            if words is not raw and words != raw:
+                return True  # a wrapper or launcher runs it
+            tokens = [w.strip(_QUOTES) for w in words]
+            if not re.fullmatch(r"(?:python|pythonw|py)[\w.]*", _verb(tokens[0])):
+                if _verb(tokens[0]) in _TEXT_VERBS or _verb(tokens[0]) in {"type", "get-content", "gc", "head",
+                                                                           "tail", "less", "more"}:
+                    continue
+                return True
+            if re.search(r"[$%`(){}<>]", segment) or not _review_allowed(tokens):
+                return True
+    return False
 
 
 def _unc_sensitive(path: str, home: str, locked: list[str]) -> bool:
@@ -1086,16 +1964,28 @@ def _guard_error(error: BaseException) -> str:
     return _GUARD_ERROR.format(detail.replace("\r", " ").replace("\n", " ")[:_CAUSE_LIMIT])
 _UNAVAILABLE = (
     "Blocked by privacy policy (policy_unavailable). The privacy policy could not "
-    "load; tell the owner. Web requests will fail until it is fixed; work that "
-    "needs no web access can continue."
+    "load, so shell commands, web requests and MCP tools from other servers are "
+    "blocked until the owner repairs it; tell the owner. File reads and edits the "
+    "guard does not otherwise restrict still work."
 )
 
 
+# SiftFetch server tools the hook leaves to the server, which checks every
+# outbound request in its transport, or which make none (policy_status takes
+# no input and must stay reachable when the policy cannot load). scan_text and
+# scan_document make no request: a value check would only ask or deny on a
+# document or path that names a listed identifier, and the hook's file-path
+# protections never read an MCP tool's arguments, so the server's own path
+# refusals guard them. The page-view, image and navigation tools are
+# deliberately absent: the hook value-checks their input first, so the owner is
+# asked (or the call denied) before the server runs. tests/test_server.py fails
+# when a tool is in neither group.
 _GUARDED_MCP_TOOLS = frozenset({
-    "mcp__siftfetch__fetch_url", "mcp__siftfetch__search", "mcp__siftfetch__search_web",
+    "mcp__siftfetch__fetch_url", "mcp__siftfetch__search_web",
     "mcp__siftfetch__fetch_and_save", "mcp__siftfetch__download_to_staging",
     "mcp__siftfetch__list_sessions",
-    "mcp__siftfetch__get_substitute",
+    "mcp__siftfetch__get_substitute", "mcp__siftfetch__policy_status",
+    "mcp__siftfetch__scan_text", "mcp__siftfetch__scan_document",
 })
 
 
@@ -1222,11 +2112,12 @@ def _patch_denial(command, cwd):
         identity = _path_identity(_expand(target))
         if identity.startswith("//"):
             locked, _ = _lock_state()
-            if _unc_sensitive(identity.lower(), home, locked):
+            if _unc_sensitive(identity.lower(), home, locked) or _unc_sensitive(identity.lower(), _manifest_folder(), []):
                 return "UNC paths can't be checked; use the drive-letter path"
             continue
-        if any(_within(path, home) for path in _candidates(target, cwd)):
-            return _TAMPER_EDIT
+        protected = _edit_target_protected(target, cwd)
+        if protected:
+            return protected
         locked, problem = _locked_target("Edit", {"file_path": target}, cwd)
         if locked:
             return _LOCK_UNKNOWN.format(path=locked, cause=problem) if problem else _LOCKED.format(path=locked)
@@ -1238,6 +2129,57 @@ def _patch_denial(command, cwd):
 # page text is not changed or withheld. A scanner failure still labels the
 # text, as not scanned.
 _CHROME_READS = frozenset({"get_page_text", "read_page", "find", "javascript_tool"})
+
+
+def _label_native_fetch(response, prompt="") -> None:
+    """Replace Claude Code's processed result, preserving its typed WebFetch metadata."""
+    output = {"hookEventName": "PostToolUse"}
+    notice = "SiftFetch: native WebFetch returned untrusted web content."
+    if isinstance(response, dict) and isinstance(response.get("result"), str):
+        try:
+            from siftfetch.cleaner import document_outline, extract_section
+            from siftfetch.tools import _label_content, _masked, label
+            from siftfetch.injection_scan import envelope
+            source = _masked(str(response.get("url") or "WebFetch"))
+            body = response["result"]
+            # Bound both scan work and hook output. Mark an omitted tail in the envelope.
+            limit = 30000
+            bounded = _masked(body[:limit])
+            labeled, scan = label(bounded, url=source, tool="WebFetch",
+                                  complete=len(body) <= limit)
+            # Only an explicit final line of the original tool input selects a view.
+            # Never interpret a selector embedded in the returned web text.
+            selector = prompt.rstrip().rsplit("\n", 1)[-1].strip() if isinstance(prompt, str) else ""
+            selected = None
+            if selector == "SiftFetch view: outline":
+                selected = document_outline(bounded)
+            elif selector.startswith("SiftFetch section: "):
+                heading = selector.removeprefix("SiftFetch section: ").strip()
+                if heading:
+                    selected = extract_section(bounded, _masked(heading))
+            if selected is not None:
+                from dataclasses import replace
+                from siftfetch.injection_scan import RISK_ORDER
+                labeled, view_scan = _label_content(selected, spotlight=scan.spotlight)
+                scan = replace(scan, risk=max((scan.risk, view_scan.risk), key=RISK_ORDER.index),
+                               complete=scan.complete and view_scan.complete,
+                               categories=tuple(sorted(set(scan.categories) | set(view_scan.categories))))
+                scope_note = "Showing a selected view. The risk grade covers the scanned WebFetch result."
+                notice += " " + scope_note
+            marked = envelope(labeled, source, scan)
+            if selected is not None:
+                marked = scope_note + "\n" + marked
+            if len(body) > limit:
+                notice += " The result was truncated before scanning."
+        except Exception:
+            marked = "SiftFetch: native WebFetch result withheld because the scanner failed."
+            notice += " The result was not scanned."
+        output["updatedToolOutput"] = {**response, "result": marked}
+    else:
+        notice += " The response format was unrecognized and was not scanned."
+    # Keep page-supplied text in the tool result, outside the hook's privileged reminder.
+    output["additionalContext"] = notice
+    sys.stdout.write(json.dumps({"hookSpecificOutput": output}))
 
 
 def _strings(value):
@@ -1307,7 +2249,10 @@ def _main() -> int:
     except Exception:
         pass  # The guarded path below reports an unavailable engine.
     if data.get("hook_event_name") == "PostToolUse":
-        _label_chrome_read(tool, data.get("tool_response"), str(tool_input.get("url") or ""))
+        if tool == "WebFetch":
+            _label_native_fetch(data.get("tool_response"), tool_input.get("prompt", ""))
+        else:
+            _label_chrome_read(tool, data.get("tool_response"), str(tool_input.get("url") or ""))
         return 0
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd()
     if tool == "apply_patch":
@@ -1321,9 +2266,19 @@ def _main() -> int:
     if tool in ("Bash", "PowerShell") and _names_policy(str(tool_input.get("command") or ""), cwd):
         _emit("deny", _TAMPER)
         return 0
+    if tool in ("Bash", "PowerShell") and _manifest_denied(tool_input["command"], cwd):
+        _emit("deny", _MANIFEST_TAMPER)
+        return 0
+    if tool in ("Bash", "PowerShell") and (_names_log(tool_input["command"], cwd)
+                                           or _review_denied(tool_input["command"])):
+        _emit("deny", _LOG_DENIAL)
+        return 0
     if tool in ("Bash", "PowerShell") and _management_command_denied(tool_input['command']):
         _emit('deny', 'Blocked by privacy policy (management_command). Agents may run doctor, status, '
               'install/setup/uninstall dry runs, --help, or tighten only. Owner: manage other changes locally.')
+        return 0
+    if tool in ("Bash", "PowerShell") and _settings_window_denied(tool_input['command']):
+        _emit('deny', _SETTINGS_DENIAL)
         return 0
     if tool in _EDIT_TOOLS:
         target = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
@@ -1331,11 +2286,12 @@ def _main() -> int:
         identity = _path_identity(_expand(target))
         if identity.startswith("//"):
             locked, _ = _lock_state()
-            if _unc_sensitive(identity.lower(), home, locked):
+            if _unc_sensitive(identity.lower(), home, locked) or _unc_sensitive(identity.lower(), _manifest_folder(), []):
                 _emit("deny", "UNC paths can't be checked; use the drive-letter path")
             return 0
-        if target and any(_within(p, home) for p in _candidates(target, cwd)):
-            _emit("deny", _TAMPER_EDIT)
+        protected = _edit_target_protected(target, cwd) if target else None
+        if protected:
+            _emit("deny", protected)
             return 0
     locked, problem = _locked_target(tool, tool_input, cwd)
     if locked:
@@ -1376,7 +2332,7 @@ def _main() -> int:
         except Exception:
             _emit("deny", _UNAVAILABLE)
             return 0
-        _shell_fetch(tool, tool_input)
+        _shell_fetch(tool, tool_input, data)
         return 0
 
     unattended = (
@@ -1394,7 +2350,7 @@ def _main() -> int:
         return 0
 
     if decision.action == "allow":
-        _shell_fetch(tool, tool_input)
+        _shell_fetch(tool, tool_input, data)
         return 0
     action = decision.action
     if action == "ask" and unattended:
@@ -1403,9 +2359,9 @@ def _main() -> int:
     return 0
 
 
-def _shell_fetch(tool, tool_input):
-    from siftfetch.shell_reroute import _decision
-    result = _decision(tool, tool_input)
+def _shell_fetch(tool, tool_input, data):
+    from siftfetch.shell_reroute import _decision, _shell_for
+    result = _decision(tool, tool_input, _shell_for(tool, data, sys.argv[1:]))
     if result:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **result}}))
 

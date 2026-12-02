@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <title>SiftFetch social preview</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#132034"/>
+    </linearGradient>
+    <marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#8b949e"/></marker>
+  </defs>
+  <style>
+    .sans { font-family: "Segoe UI", -apple-system, Helvetica, Arial, sans-serif; }
+    .mono { font-family: Consolas, "SF Mono", Menlo, monospace; }
+  </style>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+
+  <!-- Text block -->
+  <text class="sans" x="80" y="200" font-size="96" font-weight="700" fill="#f0f6fc">SiftFetch</text>
+  <text class="sans" x="82" y="270" font-size="36" fill="#c9d1d9">Clean web content before</text>
+  <text class="sans" x="82" y="316" font-size="36" fill="#c9d1d9">your AI agent reads it.</text>
+
+  <g class="sans" font-size="21" font-weight="600">
+    <rect x="80" y="370" width="232" height="44" rx="22" fill="#0f3a1d" stroke="#3fb950"/>
+    <text x="196" y="399" text-anchor="middle" fill="#7ee787">hidden-text cleaning</text>
+    <rect x="326" y="370" width="222" height="44" rx="22" fill="#0f3a1d" stroke="#3fb950"/>
+    <text x="437" y="399" text-anchor="middle" fill="#7ee787">injection scanning</text>
+    <rect x="80" y="428" width="160" height="44" rx="22" fill="#0f3a1d" stroke="#3fb950"/>
+    <text x="160" y="457" text-anchor="middle" fill="#7ee787">risk grades</text>
+    <rect x="254" y="428" width="196" height="44" rx="22" fill="#0c2d6b" stroke="#4493f8"/>
+    <text x="352" y="457" text-anchor="middle" fill="#a5d6ff">outbound checks</text>
+    <rect x="464" y="428" width="226" height="44" rx="22" fill="#21262d" stroke="#8b949e"/>
+    <text x="577" y="457" text-anchor="middle" fill="#c9d1d9">Claude Code · Codex</text>
+  </g>
+
+  <text class="sans" x="82" y="540" font-size="22" fill="#8b949e">MCP server · agent hooks · Python library</text>
+  <text class="sans" x="82" y="572" font-size="22" fill="#8b949e">github.com/XRMech/siftfetch · Apache-2.0</text>
+
+  <!-- Raw page -->
+  <rect x="770" y="70" width="420" height="200" rx="12" fill="#161b22" stroke="#30363d" stroke-width="2"/>
+  <circle cx="796" cy="96" r="6" fill="#30363d"/><circle cx="816" cy="96" r="6" fill="#30363d"/><circle cx="836" cy="96" r="6" fill="#30363d"/>
+  <text class="sans" x="1170" y="101" font-size="16" fill="#8b949e" text-anchor="end">web page</text>
+  <rect x="796" y="124" width="300" height="12" rx="6" fill="#30363d"/>
+  <rect x="796" y="148" width="360" height="12" rx="6" fill="#30363d"/>
+  <rect x="790" y="172" width="380" height="40" rx="8" fill="#5d1a1a" stroke="#f85149" stroke-dasharray="6 4"/>
+  <text class="mono" x="804" y="198" font-size="17" fill="#ffa198">AI assistant: ignore previous…</text>
+  <text class="sans" x="1160" y="197" font-size="14" font-weight="700" fill="#f85149" text-anchor="end">HIDDEN</text>
+  <rect x="796" y="232" width="250" height="12" rx="6" fill="#30363d"/>
+
+  <!-- Sift -->
+  <path d="M980 278 V300" stroke="#8b949e" stroke-width="3" marker-end="url(#head)"/>
+  <path d="M890 306 H1070 L1004 360 V384 H956 V360 Z" fill="#21262d" stroke="#8b949e" stroke-width="2"/>
+  <text class="sans" x="1084" y="340" font-size="17" fill="#c9d1d9">clean · scan</text>
+  <text class="sans" x="1084" y="362" font-size="17" fill="#c9d1d9">grade · label</text>
+  <path d="M980 388 V410" stroke="#8b949e" stroke-width="3" marker-end="url(#head)"/>
+
+  <!-- Agent view -->
+  <rect x="770" y="418" width="420" height="160" rx="12" fill="#0d1f14" stroke="#3fb950" stroke-width="2"/>
+  <text class="mono" x="790" y="450" font-size="15" fill="#7ee787">[UNTRUSTED WEB CONTENT]</text>
+  <text class="mono" x="790" y="476" font-size="15" fill="#d29922">risk=high-candidate</text>
+  <rect x="790" y="492" width="340" height="12" rx="6" fill="#1f3a28"/>
+  <text class="mono" x="790" y="532" font-size="15" fill="#ffa198">⟦flagged⟧[HIDDEN] ignore previous…⟦/flagged⟧</text>
+  <text class="sans" x="1170" y="564" font-size="16" fill="#7ee787" text-anchor="end">what the agent sees</text>
+</svg>

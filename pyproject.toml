@@ -57,6 +57,10 @@ siftfetch = "siftfetch.cli:main"
 siftfetch-server = "siftfetch.server:main"
 siftfetch-hook = "siftfetch.hook:main"
 
+[project.gui-scripts]
+# Runs without a console window on Windows, from Win+R or a shortcut.
+siftfetch-settings = "siftfetch.settings_ui:main"
+
 [project.urls]
 Homepage = "https://github.com/XRMech/siftfetch"
 Issues = "https://github.com/XRMech/siftfetch/issues"
@@ -65,7 +69,7 @@ Issues = "https://github.com/XRMech/siftfetch/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-siftfetch = ["injection_patterns.json", "public_suffix_list.dat", "templates/*.json", "benchmark_corpus/*"]
+siftfetch = ["injection_patterns.json", "public_suffix_list.dat", "templates/*.json", "benchmark_corpus/*", "settings_page/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

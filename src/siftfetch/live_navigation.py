@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+import logging
 import secrets
 import threading
 import time
@@ -25,6 +26,11 @@ _MAX_ELEMENTS = 8_000
 _MAX_INPUT = 512_000
 _CLOSE_SECONDS = 5
 _START_SECONDS = 25
+# A cold driver start on Windows can take several seconds; 15 s covers a slow
+# start while keeping an interrupted call bounded.
+_SETTLE_SECONDS = 15
+_REAPERS = set()
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -97,38 +103,64 @@ async def _open_page(stack, markup, settings):
 
 
 async def _start_driver(stack, manager):
-    # start() spawns the transport before returning a Playwright object.
-    # Shield the handshake from native cancellation and give the viewport's
-    # exit stack ownership before the first interruptible wait.
+    # start() spawns the driver, then runs its handshake. No public Playwright
+    # API reaches the driver before start() returns, so cancelling it can
+    # orphan a running driver. The start is shielded from the owner and never
+    # cancelled here: cleanup waits for it to settle and stops what it returns.
+    # The task is driven by Playwright's spawn and handshake; on success or
+    # failure its result is consumed by _stop_driver or a _reap task.
     starting = asyncio.create_task(manager.start())
-
-    async def finish(transport):
-        if starting.done() and not starting.cancelled() and starting.exception() is None:
-            await _bounded_close(starting.result().stop)
-            return
-        # Playwright 1.63's public __aexit__ permanently marks the manager
-        # stopped before it accesses the driver pipe. A failed OS spawn has
-        # no pipe to close; calling __aexit__ would mask the original error.
-        if transport is None or getattr(transport, "_output", None) is not None:
-            try:
-                await _bounded_close(lambda: manager.__aexit__(None, None, None))
-            finally:
-                if not starting.done():
-                    starting.cancel()
-                    await asyncio.gather(starting, return_exceptions=True)
-
-    async def stop_driver():
-        if not starting.done():
-            await asyncio.wait({starting}, timeout=_CLOSE_SECONDS)
-        transport = getattr(getattr(manager, "_connection", None), "_transport", None)
-        # When the OS spawn is pending, the event loop and slot must outlive
-        # the spawn. Its pipe becomes closable before the protocol handshake.
-        while transport is not None and not starting.done() and getattr(transport, "_output", None) is None:
-            await asyncio.wait({starting}, timeout=0.05)
-        await finish(transport)
-
-    stack.push_async_callback(stop_driver)
+    # Registered before the first await, so the exit stack owns the start
+    # even when the owner is interrupted on the next line.
+    stack.push_async_callback(_stop_driver, starting)
     return await asyncio.shield(starting)
+
+
+async def _stop_driver(starting):
+    # The viewport slot is released after this returns: once the driver is
+    # stopped, or once the bounded settle wait has expired.
+    if not starting.done():
+        await asyncio.wait({starting}, timeout=_SETTLE_SECONDS)
+    if starting.done():
+        await _stop_settled(starting)
+        return
+    # No public API can stop a start that has not settled. Holding the slot
+    # until it does could hold it forever, so release it, say so, and keep
+    # watching. Callers still see the error that interrupted them.
+    _log.error("Browser driver start did not settle within %s s; releasing its "
+               "viewport slot and stopping the driver if the start completes later",
+               _SETTLE_SECONDS)
+    # Driven by the start settling; cancelled only by event-loop shutdown;
+    # errors are logged. _REAPERS holds the only strong reference.
+    reaper = asyncio.create_task(_reap(starting))
+    _REAPERS.add(reaper)
+    reaper.add_done_callback(_REAPERS.discard)
+
+
+async def _stop_settled(starting):
+    if starting.cancelled():
+        _log.error("Browser driver start was cancelled before it settled; "
+                   "a driver it spawned could not be stopped")
+        return
+    # A failed start returned no Playwright object, so there is nothing to
+    # stop. Reading the exception keeps asyncio from reporting it as lost.
+    if starting.exception() is None:
+        await _bounded_close(starting.result().stop)
+
+
+async def _reap(starting):
+    try:
+        await asyncio.wait({starting})
+    except asyncio.CancelledError:
+        _log.error("Event loop closed while a browser driver start was pending; "
+                   "a driver it spawned could not be stopped")
+        raise
+    try:
+        await _stop_settled(starting)
+    except Exception:
+        _log.exception("Could not stop a browser driver whose start completed late")
+    else:
+        _log.warning("Stopped a browser driver whose start completed after its viewport closed")
 
 
 async def _bounded_close(callback):

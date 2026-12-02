@@ -1,7 +1,7 @@
 ---
 topic: live-navigation
 status: verified
-last-updated: 2026-11-18
+last-updated: 2026-11-25
 ---
 
 # Live viewport for public Python snapshots
@@ -30,7 +30,7 @@ Use the async context manager or `await browser.close()` for explicit cleanup. T
 
 ## Rendering boundary
 
-If cancellation interrupts driver startup, cleanup allows five seconds for readiness. An operating-system spawn still pending at that point keeps the call, event loop, viewport slot and offline proxy alive until its pipe becomes closable or the spawn fails. This OS wait has no fixed deadline. Browser and driver shutdown each have a separate five-second budget once their resources are available.
+If cancellation or a timeout interrupts driver startup, the start itself is never cancelled. Cleanup waits up to 15 seconds for it to finish, stops any driver it started, and then releases the viewport slot and offline proxy. If the start is still pending after 15 seconds, the slot is released anyway and an error is logged under `siftfetch.live_navigation`. A driver that finishes starting later in the same event loop is stopped then, with a warning. If the event loop closes first, Playwright offers no way to stop that start, and an error says so. The caller always gets the error that interrupted it. Browser and driver shutdown each have a separate five-second budget.
 
 The renderer uses the existing anonymous capture with its original provenance. It serves sanitized structural HTML and inline CSS from memory in a fresh offline context. The page has no owner cookies. A deny-all proxy, request routing, service-worker blocking, disabled page JavaScript and a restrictive content security policy isolate the browser from network and site-controlled actions. External styles, images, scripts and content loaded later by site code can alter the live site's appearance relative to this view. Callers can select only indexed local controls. Navigation to another URL, forms, downloads, typing and arbitrary scripts are outside the interface.
 

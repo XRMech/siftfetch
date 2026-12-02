@@ -24,6 +24,7 @@ build/
 
 # Local test and run output
 .test-runs/
+.idea/
 .test-temp/
 /.test-tmp-*/
 /.pytest-sol-audit-run-*/
@@ -33,3 +34,11 @@ build/
 .test-cache-b2*/
 runs/
 *.log
+
+# Local agent working area and per-client instruction files; never published.
+# AGENTS.md is the public instruction file.
+/.dev/
+/CLAUDE.md
+/CLAUDE.local.md
+/AGENTS.override.md
+/GEMINI.md

@@ -26,6 +26,8 @@ import re
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
+from siftfetch.reader_signals import _off
+
 BROWSER_ATTR = "data-sift-hidden"
 MARK_MIN_WORDS = 3  # shorter hidden snippets (icons, "x") are graded but not marked
 _CONTRAST_FLOOR = 1.25  # WCAG contrast ratio; 1.0 means identical colors
@@ -267,36 +269,26 @@ def hidden_regions(soup: BeautifulSoup) -> list[tuple[Tag, str]]:
     return list(iter_hidden_regions(soup))
 
 
-# Ordinary interface hiding: menus, dialogs, tabs and language pickers are
-# hidden this way on most sites (47 regions on one news front page). These
-# are marked only when they hold instruction-like text; every hidden region
-# still counts toward the injection grade.
-_UI_HIDING = ("hidden element", "hidden by CSS")
-
-
-def concealed(reason: str) -> bool:
-    """True for hiding that makes text look absent (color, size, position),
-    False for ordinary interface hiding (display, visibility, hidden)."""
-    return not reason.startswith(_UI_HIDING)
-
-
 def mark_hidden(soup: BeautifulSoup, start_marker: str = "[HIDDEN FROM READERS:",
                 end_marker: str = "[END HIDDEN]") -> list[str]:
-    """Mark hidden regions inline; returns the reason of each region marked.
+    """Mark hidden regions inline, or empty short ones; returns the reason of each region marked.
 
-    Concealed text (colored like its background, transparent, tiny,
-    off-screen, clipped) is always marked. Interface hiding is marked only
-    when the text holds instruction-like patterns. Regions shorter than
-    MARK_MIN_WORDS are left unmarked: hidden labels and icons are everywhere.
+    Every region found is marked or emptied, whatever the reason, so no
+    extract mode can show hidden text as visible. Ordinary interface hiding
+    (menus, dialogs, tabs) is marked like concealed text; the marker says the
+    text was hidden, and the grade still depends on what it says. Regions
+    shorter than MARK_MIN_WORDS (icons, "Menu", "x") are emptied, because
+    marking them would bury ordinary pages in markers. The scan reads every
+    region, short ones included, from the raw page.
     """
-    from siftfetch.injection_scan import suspicious
-
     marked = []
+    if _off("hidden:marking"):
+        return marked
     for el, reason in hidden_regions(soup):
         text = el.get_text(" ", strip=True)
         if len(text.split()) < MARK_MIN_WORDS:
-            continue
-        if not concealed(reason) and not suspicious(text):
+            # Emptied rather than removed, so a hidden table cell keeps its column.
+            el.clear()
             continue
         # Markdown converters can repeat a title outside the hidden label.
         # Preserve the value within this region instead of duplicating it.

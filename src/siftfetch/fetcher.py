@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlsplit
 import httpcore
 import httpx
 
-from siftfetch import egress_policy
+from siftfetch import egress_policy, pacing
 from siftfetch.egress_policy import EgressDenied
 
 _COOKIE_TIMEOUT = 5.0  # seconds to wait for browser cookie store before giving up
@@ -511,6 +511,9 @@ def checked_response(url: str, *, browser: str = "none", timeout: float = _TIMEO
     stalled hop can't run past it.
     A supplied validate_hop callback may reject any URL before its DNS check
     and connection; accepted hops still pass every existing egress check.
+    After a hop passes the egress check, and before it is sent, the shared
+    request pace is taken (``pacing``): the first hop may wait for a free slot
+    or raise ``pacing.PaceLimited``; a redirect to a new site is only recorded.
     """
     # The browser store is read only when the starting origin may carry
     # cookies; reading it is slow and exposes every session to this process.
@@ -534,6 +537,7 @@ def checked_response(url: str, *, browser: str = "none", timeout: float = _TIMEO
         pool=2.0,
     )
     backend = _PinnedBackend()
+    pace = pacing.FetchPace(deadline)
     current = url
     start_origin = egress_policy._origin_of(url)
     on_start_origin = True
@@ -563,6 +567,7 @@ def checked_response(url: str, *, browser: str = "none", timeout: float = _TIMEO
             if public_only and (egress_policy.destination_allowed(current)
                                 or egress_policy._is_private(backend.pins[host])):
                 raise EgressDenied(egress_policy.Decision("deny", "private_destination"))
+            pace.hop(current, backend.pins[host])
             # Owner cookies go only to the starting origin, and stop for good
             # once a redirect leaves it, so a bounce back carries nothing.
             on_start_origin = on_start_origin and egress_policy._origin_of(current) == start_origin

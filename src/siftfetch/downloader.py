@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import xml.etree.ElementTree as ElementTree
@@ -64,6 +65,20 @@ def _charset(content_type: str) -> str:
         if key.lower() == "charset" and value:
             return value.strip("\"'")
     return "utf-8"
+
+
+# type/subtype as RFC 9110 tokens; parameters and anything else are dropped.
+_MEDIA_TYPE = re.compile(r"[a-z0-9!#$%&'*+.^_`|~-]{1,63}/[a-z0-9!#$%&'*+.^_`|~-]{1,63}", re.ASCII)
+
+
+def _media_type(content_type: str) -> str:
+    """The server's media type, or "" when the header is not a plain one.
+
+    The header is page-controlled text returned outside the envelope, so only
+    a bounded token pair survives.
+    """
+    value = content_type.partition(";")[0].strip().lower()
+    return injection_scan.safe_metadata(value) if _MEDIA_TYPE.fullmatch(value) else ""
 
 
 def _validate(expect: str, data: bytes, content_type: str) -> None:
@@ -221,7 +236,7 @@ def download_to_staging(url: str, staging_dir: Path, expect: str,
         folder = _safe_folder(Path(staging_dir), "quarantine") if quarantined else downloads
         final = folder / f"{sha[:16]}.{_EXTENSIONS[expect]}"
         sidecar = final.with_name(final.name + ".siftfetch.json")
-        result = {"path": str(final), "bytes": size, "sha256": sha, "content_type": content_type,
+        result = {"path": str(final), "bytes": size, "sha256": sha, "content_type": _media_type(content_type),
                   "status": "quarantined" if quarantined else "downloaded", **scan,
                   "sidecar": str(sidecar), "provenance": "untrusted-web"}
         metadata_part = folder / f".part-{secrets.token_hex(8)}"

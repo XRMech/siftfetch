@@ -1,7 +1,7 @@
 ---
 topic: index
 status: verified
-last-updated: 2026-10-28
+last-updated: 2026-11-24
 ---
 
 # Setup
@@ -11,6 +11,7 @@ Owners enter protected values locally. Agents must never read policy or secret f
 |---|---|
 | [Install](install.md) | Create the Python environment |
 | [Guided setup](../cli.md) | Choose Standard, Lockdown or Custom |
+| [Settings window](../settings-ui.md) | Change protections, set up or remove an app without commands |
 | [Claude hook](claude-hook.md) | Connect Claude Code |
 | [Codex hook](codex-hook.md) | Connect Codex |
 | [MCP server](mcp-server.md) | Register the server |

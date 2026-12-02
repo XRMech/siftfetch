@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>SiftFetch settings</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="masthead">
+  <div class="masthead-inner">
+    <h1 data-text="pageTitle"></h1>
+    <nav id="nav" data-label="navLabel">
+      <ul class="nav-list" id="nav-list"></ul>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="content" tabindex="-1" aria-busy="true">
+  <div id="session-notice" class="notice" hidden>
+    <p class="problem-title" id="session-title"></p>
+    <p id="session-what"></p>
+    <p id="session-next"></p>
+    <details id="session-details"><summary data-text="detailsSummary"></summary><p id="session-code" class="mono"></p></details>
+  </div>
+
+  <p id="loading" class="loading" data-text="loading"></p>
+  <noscript><p>SiftFetch settings needs JavaScript turned on in this browser.</p></noscript>
+
+  <section id="screen-overview" class="screen" aria-labelledby="h-overview" hidden>
+    <h2 id="h-overview" tabindex="-1" data-text="navOverview"></h2>
+    <p class="never-asks" id="never-asks"></p>
+    <p class="status-line route-line" id="route-line" hidden></p>
+    <div class="row-actions" id="route-actions"></div>
+    <p class="status-line" id="mode-line"></p>
+    <p class="status-line" id="level-line"></p>
+    <div id="top-problem"></div>
+    <section aria-labelledby="h-clients">
+      <h3 id="h-clients" data-text="clientsTitle"></h3>
+      <ul class="plain-list" id="client-summary"></ul>
+      <p id="clients-empty" hidden data-text="noClients"></p>
+    </section>
+    <section id="setup" aria-labelledby="h-setup" hidden>
+      <h3 id="h-setup" data-text="setupTitle"></h3>
+      <p data-text="setupIntro"></p>
+      <fieldset class="choices">
+        <legend data-text="setupClients"></legend>
+        <div class="choice-list" id="setup-clients"></div>
+      </fieldset>
+      <fieldset class="choices" id="setup-scope-group">
+        <legend data-text="setupScope"></legend>
+        <div class="choice-list" id="setup-scopes"></div>
+      </fieldset>
+      <fieldset class="choices">
+        <legend data-text="setupLevel"></legend>
+        <div class="choice-list" id="setup-levels"></div>
+      </fieldset>
+      <p class="field-error" id="setup-error" hidden></p>
+      <div class="row-actions" id="setup-actions"></div>
+    </section>
+    <section id="scope-section" aria-labelledby="h-scope">
+      <h3 id="h-scope" data-text="scopeTitle"></h3>
+      <div id="scope-body"></div>
+    </section>
+    <section id="start-section" aria-labelledby="h-start">
+      <h3 id="h-start" data-text="startTitle"></h3>
+      <div id="start-body"></div>
+    </section>
+    <div id="launchers-notice"></div>
+    <div class="row-actions" id="overview-actions"></div>
+  </section>
+
+  <section id="screen-protections" class="screen" aria-labelledby="h-protections" hidden>
+    <h2 id="h-protections" tabindex="-1" data-text="navProtections"></h2>
+    <p class="screen-intro" data-text="protectionsIntro"></p>
+    <div id="level-picker"></div>
+    <div id="groups"></div>
+    <section aria-labelledby="h-info">
+      <h3 id="h-info" data-text="infoTitle"></h3>
+      <ul class="rows" id="info-rows"></ul>
+    </section>
+  </section>
+
+  <section id="screen-checks" class="screen" aria-labelledby="h-checks" hidden>
+    <h2 id="h-checks" tabindex="-1" data-text="navChecks"></h2>
+    <p class="screen-intro" data-text="checksIntro"></p>
+    <div class="row-actions" id="checks-actions"></div>
+    <p id="checks-summary" class="status-line"></p>
+    <div id="checks-list"></div>
+    <section aria-labelledby="h-live">
+      <h3 id="h-live" data-text="liveTitle"></h3>
+      <p data-text="liveIntro"></p>
+      <ol class="plain-list" id="live-list"></ol>
+    </section>
+  </section>
+
+  <section id="screen-remove" class="screen" aria-labelledby="h-remove" hidden>
+    <h2 id="h-remove" tabindex="-1" data-text="navRemove"></h2>
+    <p class="screen-intro" data-text="removeIntro"></p>
+    <div id="remove-list"></div>
+  </section>
+
+  <section id="screen-closed" class="screen" aria-labelledby="h-closed" hidden>
+    <h2 id="h-closed" tabindex="-1" data-text="closedTitle"></h2>
+    <p data-text="closedBody"></p>
+  </section>
+</main>
+
+<div id="live" class="visually-hidden live" role="status" aria-live="polite" aria-atomic="true"></div>
+
+<dialog id="review" aria-labelledby="review-title" aria-describedby="review-intro">
+  <h2 id="review-title" tabindex="-1"></h2>
+  <p id="review-intro"></p>
+  <div id="review-body"></div>
+  <div class="dialog-actions" id="review-actions"></div>
+</dialog>
+
+<dialog id="owner" aria-labelledby="owner-title" aria-describedby="owner-intro">
+  <h2 id="owner-title" tabindex="-1"></h2>
+  <p id="owner-intro"></p>
+  <div id="owner-body"></div>
+  <div class="dialog-actions" id="owner-actions"></div>
+</dialog>
+</body>
+</html>

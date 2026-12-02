@@ -1,7 +1,7 @@
 ---
 topic: index
 status: verified
-last-updated: 2026-10-28
+last-updated: 2026-11-24
 ---
 
 # Documentation
@@ -12,17 +12,19 @@ SiftFetch cleans incoming web content: hidden-text stripping, injection scanning
 | [Library](library-api.md) | Integrate Python |
 | [API detail](api/index.md) | Inspect options and results |
 | [MCP](mcp-tools.md) | Call tools |
+| [Documents](documents.md) | Label local files or text |
 | [Hook](hook.md) | Understand limits |
-| [Threat model](threat-model.md) | Review boundaries and open research |
+| [Threat model](threat-model.md) | Review boundaries |
 | [Configuration](configuration.md) | Change policy |
 | [Environment](environment.md) | Configure host processes |
 | [Sightings](sightings.md) | Review detections |
 | [Field review](field-review.md) | Review external directions and missed detections |
 | [CLI](cli.md) | Run setup commands |
+| [Settings window](settings-ui.md) | Turn protections on |
 | [Setup](setup/index.md) | Install clients |
 | [Testing](testing.md) | Run checks |
 | [Benchmark](benchmark.md) | Measure cleaning regressions |
-| [Extraction](extraction-benchmark.md) | Measure view sizes and retained evidence |
+| [Extraction](extraction-benchmark.md) | Measure view sizes |
 | [Web images](web-images.md) | Read a selected image locally |
 | [Writing](writing-docs.md) | Edit docs |
 

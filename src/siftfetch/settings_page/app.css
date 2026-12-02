@@ -1,0 +1,607 @@
+/* SiftFetch settings window. Tokens first; every component value below comes from them.
+   Light and dark colour pairs are measured by tests/test_settings_page.py. */
+
+:root {
+  color-scheme: light dark;
+
+  --color-surface-page: #F7F6F2;
+  --color-surface-row: #FFFFFF;
+  --color-text-primary: #1C1B19;
+  --color-text-secondary: #4A4843;
+  --color-accent-rule: #B45309;
+  --color-status-ok: #1F6F43;
+  --color-status-pending: #8A5A00;
+  --color-status-error: #B42318;
+  --color-focus: #B45309;
+  --color-border-control: #76736B;
+  --color-border-row: #DEDBD2;
+  --color-action-bg: #1C1B19;
+  --color-action-text: #FFFFFF;
+  --color-backdrop: rgba(28, 27, 25, 0.55);
+
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
+  --text-note: 0.875rem;
+  --text-body: 1rem;
+  --text-row: 1.125rem;
+  --text-group: 1.375rem;
+  --text-page: 1.75rem;
+  --line: 1.5;
+  --measure: 70ch;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  --radius-row: 4px;
+  --radius-dialog: 6px;
+  --shadow-dialog: 0 12px 32px rgba(0, 0, 0, 0.28);
+  --rule-width: 6px;
+  --target-min: 44px;
+  --content-max: 72rem;
+
+  --z-dialog: 300;
+  --z-live: 400;
+
+  --motion-open: 150ms ease-out;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-surface-page: #1E1E1C;
+    --color-surface-row: #2A2A27;
+    --color-text-primary: #F2F1EC;
+    --color-text-secondary: #C9C6BD;
+    --color-accent-rule: #F0A44B;
+    --color-status-ok: #6FCF97;
+    --color-status-pending: #F2C46D;
+    --color-status-error: #FF8A80;
+    --color-focus: #F0A44B;
+    --color-border-control: #8C897F;
+    --color-border-row: #45443F;
+    --color-action-bg: #F2F1EC;
+    --color-action-text: #1E1E1C;
+    --color-backdrop: rgba(0, 0, 0, 0.65);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-open: 0ms linear;
+  }
+}
+
+/* --- base ---------------------------------------------------------------------------- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-surface-page);
+  color: var(--color-text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-body);
+  line-height: var(--line);
+  overflow-wrap: break-word;
+}
+
+h1, h2, h3, h4 {
+  line-height: 1.25;
+  margin: 0 0 var(--space-3);
+}
+
+h1 { font-size: var(--text-page); }
+h2 { font-size: var(--text-group); }
+h3 { font-size: var(--text-row); }
+
+p, ul, ol {
+  margin: 0 0 var(--space-3);
+  max-width: var(--measure);
+}
+
+code, .mono {
+  font-family: var(--font-mono);
+  font-size: 0.95em;
+  overflow-wrap: anywhere;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: 3px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+h2:focus, h2:focus-visible, main:focus, main:focus-visible {
+  outline: none;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.live {
+  z-index: var(--z-live);
+}
+
+/* --- masthead and navigation --------------------------------------------------------- */
+
+.masthead {
+  border-bottom: 1px solid var(--color-border-row);
+  background: var(--color-surface-row);
+}
+
+.masthead-inner,
+.content {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 0 var(--space-4);
+}
+
+.masthead-inner {
+  padding-top: var(--space-4);
+}
+
+.masthead h1 {
+  margin-bottom: var(--space-2);
+}
+
+.nav-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0 0 var(--space-2);
+  max-width: none;
+}
+
+.nav-item {
+  min-height: var(--target-min);
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.nav-item[aria-current="page"] {
+  border-bottom-color: var(--color-accent-rule);
+  font-weight: 700;
+}
+
+.nav-item[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.nav-item.nav-close {
+  text-decoration: underline;
+}
+
+/* --- screens ------------------------------------------------------------------------- */
+
+.content {
+  padding-top: var(--space-5);
+  padding-bottom: var(--space-7);
+}
+
+.screen-intro {
+  color: var(--color-text-secondary);
+}
+
+.status-line {
+  font-size: var(--text-row);
+}
+
+/* The overview's first line says whether anything goes through SiftFetch yet. */
+.route-line {
+  font-weight: 600;
+}
+
+#route-actions:empty {
+  display: none;
+}
+
+.never-asks {
+  font-weight: 700;
+}
+
+.loading {
+  color: var(--color-text-secondary);
+}
+
+/* --- the ledger: one full-width row per protection ----------------------------------- */
+
+.group {
+  margin: 0 0 var(--space-6);
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.group > legend {
+  padding: 0;
+  margin-bottom: var(--space-3);
+}
+
+.group > legend h3 {
+  font-size: var(--text-group);
+  margin: 0;
+}
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-width: none;
+}
+
+.row {
+  position: relative;
+  min-height: var(--target-min);
+  margin: 0 0 var(--space-2);
+  padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + var(--rule-width));
+  background: var(--color-surface-row);
+  border: 1px solid var(--color-border-row);
+  border-radius: var(--radius-row);
+}
+
+/* The left rule repeats the written state: solid = read back or checked,
+   dashed = pending or partial, none = off. Never the only signal. */
+.row::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  left: -1px;
+  width: 0;
+  border-left: var(--rule-width) solid transparent;
+  border-radius: var(--radius-row) 0 0 var(--radius-row);
+}
+
+.row.rule-solid::before { border-left-color: var(--color-accent-rule); }
+.row.rule-dashed::before { border-left-style: dashed; border-left-color: var(--color-accent-rule); }
+.row.rule-dotted::before { border-left-style: dotted; border-left-color: var(--color-border-control); }
+
+.row-label {
+  display: block;
+  font-size: var(--text-row);
+  font-weight: 700;
+  margin: 0 0 var(--space-1);
+}
+
+/* What a row protects against is the explanation the audience reads first, so it
+   keeps body size; only notes use the smaller step. */
+.row-protects {
+  color: var(--color-text-secondary);
+  font-size: var(--text-body);
+  margin-bottom: var(--space-2);
+}
+
+.row-note {
+  color: var(--color-text-secondary);
+  font-size: var(--text-note);
+  margin-bottom: var(--space-2);
+}
+
+.row-state {
+  margin-bottom: var(--space-2);
+}
+
+.state-ok { color: var(--color-status-ok); }
+.state-pending { color: var(--color-status-pending); }
+.state-error { color: var(--color-status-error); }
+
+.row-state strong {
+  font-weight: 700;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.choices {
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.choices > legend {
+  padding: 0;
+}
+
+.choice,
+.switch {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: var(--target-min);
+  padding: 0 var(--space-2) 0 0;
+  cursor: pointer;
+}
+
+.choice-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-4);
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--color-action-bg);
+}
+
+.pending-choice {
+  font-size: var(--text-note);
+  color: var(--color-text-secondary);
+}
+
+/* --- buttons and fields -------------------------------------------------------------- */
+
+.button {
+  min-height: var(--target-min);
+  min-width: var(--target-min);
+  padding: var(--space-2) var(--space-4);
+  border: 2px solid var(--color-border-control);
+  border-radius: var(--radius-row);
+  background: var(--color-surface-row);
+  color: var(--color-text-primary);
+  font: inherit;
+  cursor: pointer;
+  text-align: center;
+}
+
+.button.primary {
+  background: var(--color-action-bg);
+  border-color: var(--color-action-bg);
+  color: var(--color-action-text);
+  font-weight: 700;
+}
+
+.button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.field {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: flex-end;
+}
+
+.field-label {
+  display: block;
+  font-weight: 700;
+  margin-bottom: var(--space-1);
+}
+
+.field-box {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.text-input {
+  width: 100%;
+  min-height: var(--target-min);
+  padding: var(--space-2) var(--space-3);
+  border: 2px solid var(--color-border-control);
+  border-radius: var(--radius-row);
+  background: var(--color-surface-row);
+  color: var(--color-text-primary);
+  font: inherit;
+}
+
+.text-input[aria-invalid="true"] {
+  border-color: var(--color-status-error);
+}
+
+.command-box {
+  margin-bottom: var(--space-3);
+}
+
+.command {
+  display: block;
+  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 2px solid var(--color-border-control);
+  border-radius: var(--radius-row);
+  background: var(--color-surface-row);
+  white-space: pre-wrap;
+}
+
+.field-error {
+  color: var(--color-status-error);
+  font-weight: 700;
+  flex-basis: 100%;
+  max-width: none;
+  margin: var(--space-1) 0 0;
+}
+
+/* --- notices, lists, details --------------------------------------------------------- */
+
+.notice {
+  margin: 0 0 var(--space-5);
+  padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + var(--rule-width));
+  position: relative;
+  background: var(--color-surface-row);
+  border: 1px solid var(--color-border-row);
+  border-radius: var(--radius-row);
+}
+
+.notice::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  left: -1px;
+  border-left: var(--rule-width) double var(--color-status-error);
+  border-radius: var(--radius-row) 0 0 var(--radius-row);
+}
+
+.notice.info::before {
+  border-left: var(--rule-width) solid var(--color-accent-rule);
+}
+
+.problem-title {
+  font-weight: 700;
+  color: var(--color-status-error);
+  margin-bottom: var(--space-1);
+}
+
+details {
+  margin: var(--space-2) 0;
+  font-size: var(--text-note);
+}
+
+/* Already at the note size: the usual monospace step down would go below the scale's floor. */
+details .mono {
+  font-size: 1em;
+}
+
+.checks-group > .row-actions {
+  margin-bottom: var(--space-2);
+}
+
+#top-problem > .row-actions,
+#setup,
+.screen > .row-actions {
+  margin-bottom: var(--space-5);
+}
+
+summary {
+  cursor: pointer;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  text-decoration: underline;
+}
+
+.plain-list {
+  padding-left: var(--space-5);
+}
+
+.plain-list li {
+  margin-bottom: var(--space-1);
+}
+
+.checks-group {
+  margin-bottom: var(--space-5);
+}
+
+.check {
+  margin-bottom: var(--space-2);
+}
+
+.check-status {
+  font-weight: 700;
+}
+
+.client-block {
+  margin-bottom: var(--space-5);
+}
+
+.counts {
+  padding-left: var(--space-5);
+}
+
+/* --- dialogs ------------------------------------------------------------------------- */
+
+dialog {
+  z-index: var(--z-dialog);
+  width: min(40rem, calc(100vw - 2 * var(--space-4)));
+  max-height: calc(100vh - 2 * var(--space-4));
+  overflow: auto;
+  padding: var(--space-5);
+  border: 1px solid var(--color-border-control);
+  border-radius: var(--radius-dialog);
+  background: var(--color-surface-row);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-dialog);
+}
+
+dialog[open] {
+  animation: dialog-open var(--motion-open);
+}
+
+dialog::backdrop {
+  background: var(--color-backdrop);
+}
+
+@keyframes dialog-open {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+.dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+}
+
+.dialog-section {
+  margin-bottom: var(--space-4);
+}
+
+.dialog-section h3 {
+  font-size: var(--text-body);
+  margin-bottom: var(--space-2);
+}
+
+.result-ok .result-mark { font-weight: 700; color: var(--color-status-ok); }
+.result-refused .result-mark { font-weight: 700; color: var(--color-status-error); }
+#scope-section, #start-section { margin-top: var(--space-5); }
+/* The word "Weaker:" carries the meaning; the colour only repeats it. */
+.weakens-mark { font-weight: 700; color: var(--color-status-pending); }
+
+.kv dt {
+  font-weight: 700;
+}
+
+.kv dd {
+  margin: 0 0 var(--space-2);
+}
+
+@media (max-width: 30rem) {
+  .content { padding-top: var(--space-4); }
+  dialog { padding: var(--space-4); }
+  .row { padding-right: var(--space-3); }
+}

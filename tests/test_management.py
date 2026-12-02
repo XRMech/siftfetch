@@ -135,13 +135,123 @@ def test_classifier(before, after, allowed):
 @pytest.mark.parametrize('before,after,allowed', [
     ({'web_search': 'live'}, {'web_search': 'disabled'}, True),
     ({'web_search': 'disabled'}, {'web_search': 'live'}, False),
-    ({'ignore_default_excludes': True}, {'ignore_default_excludes': False}, True),
+    # Owner-managed: install never writes it, so no change to it is a client tightening.
+    ({'ignore_default_excludes': True}, {'ignore_default_excludes': False}, False),
     ({'ignore_default_excludes': False}, {'ignore_default_excludes': True}, False),
     ({'deny': ['a']}, {'deny': ['a', 'b']}, True),
     ({'deny': ['a']}, {'deny': []}, False),
 ])
 def test_client_classifier(before, after, allowed):
     assert m.classify(before, after, client=True) is allowed
+
+
+# The four keys the settings window raises. Each table lists every valid value,
+# absence, wrong types and unknown spellings; `expected` is written from the
+# design table (toggles.md), not from the classifier, so a classifier bug fails.
+_ABSENT = object()
+_WRONG_TYPES = (True, False, 1, 0, None, 2.5, [], ['deny'], {}, {'mode': 'deny'})
+
+
+def _string_rule(order, default):
+    """Allowed when the key is present and valid afterwards, no lower than before."""
+    def expected(before, after):
+        if after is _ABSENT or type(after) is not str or after not in order:
+            return False
+        if before is _ABSENT:
+            return order[after] >= order[default]
+        return type(before) is str and before in order and order[after] >= order[before]
+    return expected
+
+
+def _spotlight_rule(before, after):
+    valid = ('paragraph', 'words', 'off')
+    if after is _ABSENT or type(after) is not str or after not in valid:
+        return False
+    if before is _ABSENT:
+        return after == 'paragraph'
+    if type(before) is not str or before not in valid:
+        return False
+    return before == after or (before == 'off' and after in ('paragraph', 'words'))
+
+
+def _cookies_rule(before, after):
+    if after is _ABSENT or type(after) is not bool:
+        return False
+    if before is _ABSENT:
+        return after is True
+    return type(before) is bool and (after is True or before is after)
+
+
+_KEY_TABLES = {
+    'shell_fetch': (('off', 'reroute', 'deny'), ('DENY', 'block', '', ' deny', 'reroute\n'),
+                    _string_rule({'off': 0, 'reroute': 1, 'deny': 2}, 'reroute')),
+    'spotlight': (('paragraph', 'words', 'off'), ('Paragraph', 'on', 'none', ''), _spotlight_rule),
+    'sightings': (('on', 'off'), ('ON', 'yes', 'true', ''), _string_rule({'off': 0, 'on': 1}, 'on')),
+    'cookies_attended_only': ((True, False), ('true', 'false', 1, 0, None, [], {}), _cookies_rule),
+}
+
+
+def _transition_rows():
+    rows = []
+    for key, (valid, unknown, rule) in _KEY_TABLES.items():
+        bad = unknown if key == 'cookies_attended_only' else (*unknown, *_WRONG_TYPES)
+        values = (_ABSENT, *valid, *bad)
+        for before in values:
+            for after in values:
+                if before is _ABSENT and after is _ABSENT:
+                    continue
+                rows.append((key, before, after, rule(before, after)))
+    return rows
+
+
+_ROWS = _transition_rows()
+
+
+def _documents(key, before, after):
+    return ({} if before is _ABSENT else {key: before}), ({} if after is _ABSENT else {key: after})
+
+
+def test_transition_table_is_complete():
+    # Every key has raise, equal, lower, absent, wrong-type and unknown rows,
+    # and both outcomes; a shrunken table would quietly prove less.
+    for key in _KEY_TABLES:
+        rows = [row for row in _ROWS if row[0] == key]
+        assert any(row[3] for row in rows) and not all(row[3] for row in rows)
+        assert any(row[1] is _ABSENT for row in rows) and any(row[2] is _ABSENT for row in rows)
+    assert len(_ROWS) == 1070
+
+
+@pytest.mark.parametrize('key,before,after,allowed', _ROWS)
+def test_should_follow_the_transition_table_when_classifying_window_keys(key, before, after, allowed):
+    assert m.classify(*_documents(key, before, after)) is allowed
+
+
+@pytest.mark.parametrize('key,before,after,allowed', [row for row in _ROWS if row[1] != row[2] or
+                                                       type(row[1]) is not type(row[2])])
+def test_should_refuse_lowerings_and_bad_values_when_validation_is_bypassed(monkeypatch, key, before, after, allowed):
+    # The classifier must not rely on validate_policy alone for these keys.
+    monkeypatch.setattr(m.policy, 'validate_policy', lambda name, data: data)
+    assert m.classify(*_documents(key, before, after)) is allowed
+
+
+@pytest.mark.parametrize('key,before,after,allowed', _ROWS)
+def test_should_refuse_window_keys_when_classifying_client_settings(key, before, after, allowed):
+    before_doc, after_doc = _documents(key, before, after)
+    if before_doc == after_doc and all(type(before_doc[k]) is type(after_doc[k]) for k in before_doc):
+        return
+    assert m.classify(before_doc, after_doc, client=True) is False
+
+
+@pytest.mark.parametrize('before,after,allowed', [
+    ({'shell_fetch': 'off', 'spotlight': 'off'}, {'shell_fetch': 'deny', 'spotlight': 'paragraph'}, True),
+    ({'shell_fetch': 'reroute', 'sightings': 'on'}, {'shell_fetch': 'deny', 'sightings': 'off'}, False),
+    ({'cookies_attended_only': False, 'enabled': True}, {'cookies_attended_only': True, 'enabled': False}, False),
+    ({'spotlight': 'words', 'guard_lock': False}, {'spotlight': 'paragraph', 'guard_lock': True}, False),
+    ({'sightings_max_bytes': 10}, {'sightings_max_bytes': 20}, False),
+    ({}, {'download_dir': 'C:/elsewhere'}, False),
+])
+def test_should_refuse_a_mixed_change_when_any_key_lowers(before, after, allowed):
+    assert m.classify(before, after) is allowed
 
 
 @pytest.mark.parametrize('format', ['json', 'toml'])
@@ -199,7 +309,7 @@ def test_wizard_five_prompts(home, monkeypatch, preset):
     assert 'PostToolUse' in cli._read_settings(home / '.claude/settings.json')['hooks']
     codex = cli._read_settings(home / '.codex/config.toml')
     assert codex['web_search'] == 'disabled'
-    assert codex['shell_environment_policy']['ignore_default_excludes'] is False
+    assert 'shell_environment_policy' not in codex
     if preset != 'standard':
         assert str(Path(cli.__file__).resolve().parent) in config['guard_lock']['paths']
         assert str(Path(sys.prefix).resolve()) in config['guard_lock']['paths']
@@ -214,8 +324,7 @@ def test_wizard_cancel_dry_run_and_temp(home, monkeypatch):
     assert not (home / '.claude').exists()
 
 
-@pytest.mark.parametrize('client', ['claude', 'codex'])
-@pytest.mark.parametrize('scope', ['user', 'project'])
+@pytest.mark.parametrize('client,scope', [('claude', 'user'), ('claude', 'project'), ('codex', 'user')])
 def test_receipt_three_way_round_trip(home, client, scope):
     kwargs = {'home': home, 'project': home}
     targets = cli._targets(client, scope, **kwargs)
@@ -319,6 +428,42 @@ def test_editor_handoff_never_values(home, monkeypatch, capsys):
 ])
 def test_management_command_table(command, denied):
     assert hook._management_command_denied(command) is denied
+
+
+@pytest.mark.parametrize('name', ['shell-deny', 'shell-reroute', 'spotlight-on', 'sightings-on', 'logins-attended'])
+def test_should_allow_new_tighten_names_through_the_hook_grammar(name):
+    assert hook._management_command_denied('siftfetch tighten ' + name) is False
+    assert hook._management_command_denied('python -m siftfetch tighten ' + name) is False
+    assert m.management_argv_allowed(['tighten', name])
+    # Extra arguments, a loosening spelling or an unknown name stay denied.
+    assert hook._management_command_denied('siftfetch tighten ' + name + ' extra') is True
+    assert not m.management_argv_allowed(['tighten', name, 'off'])
+
+
+@pytest.mark.parametrize('command', ['siftfetch tighten shell-off', 'siftfetch tighten spotlight-off',
+                                     'siftfetch tighten sightings-off', 'siftfetch tighten logins-anytime'])
+def test_should_deny_unknown_tighten_names_through_the_hook_grammar(command):
+    assert hook._management_command_denied(command) is True
+
+
+@pytest.mark.parametrize('command', [
+    'siftfetch search-failures', 'siftfetch search-failures --json', 'siftfetch search-failures --recent 5',
+    'python -m siftfetch search-failures --json --recent 20', 'py -3 -I -m siftfetch.cli search-failures',
+    'powershell -Command "siftfetch search-failures --recent 1"', 'SIFTFETCH_DATA=x siftfetch search-failures',
+    'siftfetch search-failures --help',
+])
+def test_should_deny_agents_the_search_failures_command(command):
+    # Its --recent rows can hold query text when case_study_sites is on, so it is owner-only.
+    assert hook._management_command_denied(command) is True
+    assert not m.management_argv_allowed(['search-failures'])
+
+
+def test_should_keep_the_hook_tighten_list_equal_to_the_cli_table():
+    assert tuple(cli._TIGHTEN) == m._TIGHTEN_NAMES
+    names = [*cli._TIGHTEN, 'blocked-domain']
+    assert all(m.management_argv_allowed(['tighten', name] + (['blocked.example'] if name == 'blocked-domain' else []))
+               for name in names)
+    assert not m.management_argv_allowed(['tighten', 'contact-alias'])
 
 
 @pytest.mark.parametrize('name', ['.codex/hooks.json', '.claude.json'])
@@ -458,7 +603,8 @@ def test_replace_preserves_isolation_flags(home, monkeypatch):
 @pytest.mark.parametrize('scope', ['user', 'project'])
 def test_uninstall_apply_round_trip(home, prior, scope):
     kwargs = {'home': home, 'project': home}
-    codex = cli._targets('codex', scope, **kwargs)[0]
+    # Codex has no project scope; the project run covers Claude alone.
+    codex = cli._targets('codex', 'user', home)[0]
     codex.parent.mkdir()
     codex.write_text('# owner comment\n' + ('web_search = ' + json.dumps(prior) + '\n' if prior else ''))
     claude = cli._targets('claude', scope, **kwargs)[0]
@@ -466,8 +612,10 @@ def test_uninstall_apply_round_trip(home, prior, scope):
     existing = ['WebFetch', 'Read(**/.env)', 'owner-deny']
     claude.write_text(json.dumps({'permissions': {'deny': existing}, 'owner': 'keep'}))
     policies = {p: p.read_bytes() for p in (home / 'policy').glob('*.json')}
-    assert cli.setup(['claude', 'codex'], scope, 'standard', True, **kwargs) == 0
-    assert cli._read_settings(codex)['web_search'] == 'disabled'
+    clients = ['claude', 'codex'] if scope == 'user' else ['claude']
+    assert cli.setup(clients, scope, 'standard', True, **kwargs) == 0
+    if 'codex' in clients:
+        assert cli._read_settings(codex)['web_search'] == 'disabled'
     backups = receipt.uninstall_plan(scope=scope, **kwargs)[4]
     assert backups
     prompts = []
@@ -520,7 +668,7 @@ def test_legacy_uninstall_apply(home, client):
         assert all(not groups for groups in after['hooks'].values())
     else:
         assert after['web_search'] == before['web_search']
-        assert after['shell_environment_policy'] == before['shell_environment_policy']
+        assert after.get('shell_environment_policy') == before.get('shell_environment_policy')
     assert 'siftfetch' not in after.get('mcp_servers', {})
     assert not (home / 'policy/install-manifest.json').exists()
 
@@ -618,12 +766,13 @@ def test_uninstall_failure_keeps_backups_and_journal_pending(home, monkeypatch):
 def test_uninstall_removes_files_and_servers_setup_created(home, scope):
     kwargs = {'home': home, 'project': home}
     claude_settings, claude_mcp = cli._targets('claude', scope, **kwargs)
-    codex_config, codex_hooks = cli._targets('codex', scope, **kwargs)
+    codex_config, codex_hooks = cli._targets('codex', 'user', home)
     claude_mcp.parent.mkdir(parents=True, exist_ok=True)
     claude_mcp.write_text(json.dumps({'mcpServers': {'other': {'command': 'x'}}}))
     assert not codex_hooks.exists()
-    assert cli.setup(['claude', 'codex'], scope, 'standard', True, **kwargs) == 0
-    assert codex_hooks.exists() and 'siftfetch' in cli._read_settings(claude_mcp)['mcpServers']
+    clients = ['claude', 'codex'] if scope == 'user' else ['claude']
+    assert cli.setup(clients, scope, 'standard', True, **kwargs) == 0
+    assert codex_hooks.exists() == (scope == 'user') and 'siftfetch' in cli._read_settings(claude_mcp)['mcpServers']
     answers = iter(['uninstall', ''])
     assert cli.uninstall(scope=scope, apply=True, prompt=lambda _: next(answers), **kwargs) == 0
     assert cli._read_settings(claude_mcp) == {'mcpServers': {'other': {'command': 'x'}}}

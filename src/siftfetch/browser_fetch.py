@@ -21,7 +21,8 @@ clicks, types or submits, so text on a page cannot drive it anywhere.
   debugging protocol, never the OS mouse or keyboard. The window is
   off-screen, minimized or visible, per the ``window`` setting; an agent can
   ask for a visible window on one read when the owner wants to watch.
-- **Rate-limited** to ``max_per_minute`` page reads.
+- **Rate-limited** to ``max_per_minute`` page reads, and each read takes one
+  slot of the shared request pace (``pacing``).
 
 Headless browsers are refused by the same walls: in the author's tests,
 headless Edge got through none of 9 walled sites, and a real Edge window got
@@ -37,7 +38,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from siftfetch import egress_policy, egress_proxy, hidden_text
+from siftfetch import egress_policy, egress_proxy, hidden_text, pacing
 from siftfetch.egress_policy import EgressDenied
 
 _CHALLENGE_TITLES = ("just a moment", "attention required", "please wait", "checking your browser")
@@ -119,6 +120,7 @@ def read_page(url: str, window: str | None = None) -> BrowserPage:
         EgressDenied: the policy denied the page itself.
         BrowserFetchUnavailable: reads are off or rate-limited, Playwright is
             missing, or the browser failed to start or load the page.
+        pacing.PaceLimited: the shared request pace stayed full past its wait bound.
     """
     settings = egress_policy.browser_fetch_settings()
     if settings["mode"] == "off":
@@ -126,6 +128,8 @@ def read_page(url: str, window: str | None = None) -> BrowserPage:
     decision = egress_policy.check_url(url, op="fetch", tool="browser-fetch")
     if decision.action != "allow":
         raise EgressDenied(decision)
+    # One page read is one request to its site; the page's own sub-requests are not counted.
+    pacing.fetch_slot(url)
     _take_rate_slot(settings["max_per_minute"])
 
     try:

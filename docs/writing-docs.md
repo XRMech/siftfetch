@@ -1,14 +1,14 @@
 ---
 topic: writing-docs
 status: verified
-last-updated: 2026-10-30
+last-updated: 2026-11-23
 ---
 
 # Writing documentation
 Document verified code, not intentions. Never include personal data or real aliases. Use repository placeholders; keep SiftFetch generic and standalone.
 
 ## Structure rules
-README.md is the human landing page: no frontmatter, because GitHub and PyPI render it as a table; topic budget; it explains purpose, shows real output and links onward. Agents route through AGENTS.md, llms.txt and docs/index.md. SETUP.md and docs/index.md are routers under approximately 400 tokens. Use a table with one row per directly routed doc and one-line "read when". Topic files target 1500 tokens; split larger topics into a subfolder with its own index.md. Lint estimates tokens as characters divided by four, allowing 10% tolerance: 440 router / 1650 topic tokens. This is a documented estimate, not a model tokenizer.
+README.md is the human landing page: no frontmatter, because GitHub and PyPI render it as a table; topic budget; it explains purpose, shows real output and links onward. Agents route through AGENTS.md, llms.txt and docs/index.md. SETUP.md and docs/index.md are routers under approximately 400 tokens. Use a table with one row per directly routed doc and one-line "read when". Topic files target 2000 tokens; split larger topics into a subfolder with its own index.md. Lint estimates tokens as characters divided by four, allowing 10% tolerance: 440 router / 2200 topic tokens. This is a documented estimate, not a model tokenizer.
 
 Every document except README.md has frontmatter: topic, status, last-updated. Last-updated is an absolute ISO date verified against code, such as 2026-10-27. Relative update claims are prohibited. CLI duration filters are not update dates.
 

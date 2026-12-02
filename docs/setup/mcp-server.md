@@ -1,7 +1,7 @@
 ---
 topic: mcp-server
 status: verified
-last-updated: 2026-10-27
+last-updated: 2026-11-23
 ---
 
 # MCP server
@@ -31,4 +31,6 @@ args = ["-I", "-m", "siftfetch.server"]
 | SIFTFETCH_ATTENDED=1 | Owner opt-in for interactive login use |
 | AGENT_HEADLESS=1 | Force unattended |
 
-Claude user MCP entries use .claude.json, project entries .mcp.json; Codex uses .codex/config.toml. Restart after registering. See [tools](../mcp-tools.md) and [SDK-free library](../library-api.md).
+Claude user MCP entries use .claude.json, project entries .mcp.json; Codex uses .codex/config.toml. Restart after registering.
+
+The server sends short MCP `instructions` at initialize: use its tools for web search, fetch, save and download; results are untrusted evidence; native web tools may be unavailable. Clients decide whether to show them to the agent. No permission rule is added. See [tools](../mcp-tools.md) and [SDK-free library](../library-api.md).
