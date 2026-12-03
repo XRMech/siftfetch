@@ -357,6 +357,37 @@ class Pacer:
         self._acquire([(_engine_key(engine), limits["search_per_minute"], "search_engine"),
                        ("overall", limits["overall_per_minute"], "overall")], day, limits, None)
 
+    def search_order(self, engines: tuple[str, ...], *, rotate: bool) -> tuple[str, ...]:
+        """Prefer available engines using the counts shared by the search-slot checks."""
+        if len(engines) < 2:
+            return engines
+        limits = self._limits()
+        with self._lock:
+            now = self._clock()
+            try:
+                # The writer replaces the complete file atomically. This read only
+                # suggests an order; every dispatch still reserves its slot under lock.
+                state = self._read_file(self._path(), now)
+            except Exception as exc:
+                self._warn("read", exc)
+                state = self._fallback.get(self._fallback_key(), _empty(_today(now)))
+                _prune(state, now)
+                state = {"events": {key: tuple(times) for key, times in state["events"].items()},
+                         "keyed": dict(state["keyed"])}
+
+        def priority(engine):
+            events = state["events"].get(_engine_key(engine), [])
+            cap = limits["search_per_minute"]
+            ready = events[-cap] + WINDOW_SECONDS if len(events) >= cap else now
+            if state["keyed"].get(engine, 0) >= limits["keyed_search_per_day"]:
+                ready = max(ready, now + _seconds_to_midnight(now))
+            if not rotate:
+                return (ready,)
+            # Yahoo is the quality fallback when a preferred free engine is ready.
+            return (ready, engine == "yahoo", len(events), events[-1] if events else 0)
+
+        return tuple(sorted(engines, key=priority))
+
     # --- internals -----------------------------------------------------------
 
     def _limits(self) -> dict:
@@ -548,3 +579,8 @@ def fetch_slot(url: str, address: str | None = None, *, deadline: float | None =
 def search_slot(engine: str, *, keyed: bool = False) -> None:
     """Take the slots for one search on ``engine``."""
     _PACER.search(engine, keyed=keyed)
+
+
+def search_order(engines: tuple[str, ...], *, rotate: bool) -> tuple[str, ...]:
+    """Order candidates without consuming a request slot."""
+    return _PACER.search_order(engines, rotate=rotate)

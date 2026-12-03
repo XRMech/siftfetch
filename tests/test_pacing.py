@@ -103,6 +103,9 @@ class Recorder:
         if self.refuse:
             raise self.refuse
 
+    def search_order(self, engines, *, rotate):
+        return engines
+
     def hop(self, url, address=None):
         self.calls.append(("hop", url, address))
 
@@ -577,6 +580,29 @@ def test_search_skips_a_full_engine_for_the_next(engines, pacer, home):
     search.search_web(QUERY)
     results = search.search_web(QUERY)
     assert calls == ["duckduckgo", "brave"] and results[0]["engines"] == ["brave"]
+
+
+def test_default_search_rotates_across_workers_before_an_engine_fills(engines, clock, pacer, home, monkeypatch):
+    calls, behaviour = engines
+    behaviour.update({name: ON_TOPIC for name in search.DEFAULT_ENGINES})
+    for _ in range(5):
+        monkeypatch.setattr(pacing, "_PACER", pacing.Pacer(clock=clock, sleep=clock.sleep))
+        search.search_web(QUERY)
+    assert calls == ["duckduckgo", "brave", "mojeek", "startpage", "duckduckgo"]
+    assert not clock.sleeps
+
+
+def test_explicit_engine_order_skips_a_short_wait_when_another_is_ready(engines, clock, pacer, home):
+    calls, behaviour = engines
+    behaviour.update(duckduckgo=ON_TOPIC, brave=ON_TOPIC)
+    limits(home, search_per_minute=1, max_wait_seconds=5)
+    order = ("brave", "duckduckgo")
+    search.search_web(QUERY, engines=order)
+    clock.now += 58
+    search.search_web(QUERY, engines=order)
+    assert calls == ["brave", "duckduckgo"] and not clock.sleeps
+    search.search_web(QUERY, engines=order)
+    assert calls[-1] == "brave" and 2 <= sum(clock.sleeps) < 3
 
 
 def test_search_refuses_plainly_when_every_engine_is_full(engines, pacer, home):

@@ -25,7 +25,7 @@ from siftfetch.domains import normalize_host
 from siftfetch.egress_policy import EgressDenied
 from siftfetch.injection_scan import safe_metadata
 
-# Full-text web engines, tried in this order. DDGS's own "auto" mode starts with
+# Full-text web engines in tie-break order. DDGS's own "auto" mode starts with
 # Wikipedia and Grokipedia, which return one fuzzy title match for the whole
 # query, then races every engine at once. Yahoo stays last: from a blocked or
 # rate-limited address it answers with results for the first query word only,
@@ -127,8 +127,8 @@ def search_web(query: str, max_results: int = 5, *, engines: tuple[str, ...] | N
                recorder: Callable[[str, list[Attempt], list[dict], int], object] | None = None) -> list[dict]:
     """Search the web after the egress policy approves the query.
 
-    Engines from ``engines`` (default: enabled free engines) are tried one at a
-    time, in order, until one returns on-topic results; an engine cooling down
+    Available engines are tried one at a time until one returns on-topic results.
+    Default searches rotate across the least-used preferred free engines. An engine cooling down
     after a block, rate limit, timeout or error is skipped. Blocks and rate
     limits (a bot-challenge page counts as a block) are shared with other
     processes through ``COOLDOWN_FILE`` in the data folder. The policy check
@@ -166,6 +166,11 @@ def search_web(query: str, max_results: int = 5, *, engines: tuple[str, ...] | N
     order = _engine_order(engines, allow_paid_fallback=allow_paid_fallback)
     _check(query)
     _load_shared_cooldowns()
+    if engines is None:
+        free = tuple(engine for engine in order if engine not in search_providers.PROVIDERS)
+        order = pacing.search_order(free, rotate=True) + tuple(engine for engine in order if engine not in free)
+    else:
+        order = pacing.search_order(order, rotate=False)
     started = monotonic()
     attempts: list[Attempt] = []
     kept: dict[str, dict] = {}

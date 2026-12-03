@@ -1,7 +1,7 @@
 ---
 topic: request-pacing
 status: verified
-last-updated: 2026-11-26
+last-updated: 2026-12-03
 ---
 
 # Request pacing
@@ -22,6 +22,8 @@ Every SiftFetch process on the machine (each agent session's MCP server, the lib
 - Loopback and `local_endpoints` are never counted.
 
 ## When a limit is full
+By default, search starts with the least-used available preferred free engine in the shared minute window. Ties use the oldest last request and then the configured engine order. Yahoo remains a fallback. An explicit engine list keeps its order among available engines. If the listed engines are all paced, the one whose slot opens first gets the first chance within the wait budget. Keyed fallback still requires opt-in. Independent page fetches use their destination's site counter.
+
 The call waits for the next free slot, up to `max_wait_seconds` for the whole tool call and never past a request's own deadline, then fails plainly, for example `Fetch failed (pace_limited): SiftFetch's request pace limit is reached: 12 requests to this site in the last minute (limit 12 a minute), counted across every agent session on this machine. Try again in about 20 seconds, with fewer requests.` followed by one line of advice: search first, read outlines and follow the best few leads. The library raises `siftfetch.pacing.PaceLimited`. A full engine is skipped for the next one; a full keyed day prevents an API request. Results past half a limit carry a `PACE:` line or `pacing_note` ([MCP tools](mcp-tools.md#errors-and-safety)).
 
 ## Changing the limits

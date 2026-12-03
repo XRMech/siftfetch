@@ -39,6 +39,12 @@ def synthetic_policy(tmp_path, monkeypatch):
     search._cooling.clear()
 
 
+@pytest.fixture
+def two_free_engines(monkeypatch):
+    # These cases isolate cooldown persistence and expiry across two readers.
+    monkeypatch.setenv("SIFTFETCH_DISABLED_SEARCH_ENGINES", "mojeek,startpage,yahoo")
+
+
 def enable_records(tmp_path, **extra):
     (tmp_path / "config.json").write_text(json.dumps({"failed_sites": "on", **extra}), encoding="utf-8")
 
@@ -93,14 +99,14 @@ def test_should_try_engines_in_default_order_and_stop_at_first_on_topic_set(monk
     assert all("notice" not in r for r in results)
 
 
-def test_should_skip_engine_cooling_down_after_rate_limit(monkeypatch):
+def test_should_skip_engine_cooling_down_after_rate_limit(two_free_engines, monkeypatch):
     calls = fake_engines(monkeypatch, {"duckduckgo": failure("rate_limited", 429), "brave": ON_TOPIC})
     search.search_web(QUERY)
     search.search_web(QUERY)
     assert calls == ["duckduckgo", "brave", "brave"]
 
 
-def test_should_retry_engine_after_cool_down_expires(monkeypatch):
+def test_should_retry_engine_after_cool_down_expires(two_free_engines, monkeypatch):
     clock = [1_800_000_000.0]
     monkeypatch.setattr(search, "wall_time", lambda: clock[0])
     calls = fake_engines(monkeypatch, {"duckduckgo": failure("rate_limited", 429), "brave": ON_TOPIC})
@@ -379,7 +385,7 @@ def cooldown_file():
     return saving.data_dir() / search.COOLDOWN_FILE
 
 
-def test_should_skip_engine_another_process_saw_blocked(monkeypatch):
+def test_should_skip_engine_another_process_saw_blocked(two_free_engines, monkeypatch):
     calls = fake_engines(monkeypatch, {"duckduckgo": failure("blocked", 202), "brave": ON_TOPIC})
     search.search_web(QUERY)
     search._cooling.clear()  # a second server process starts with an empty table
@@ -401,7 +407,7 @@ def test_should_store_only_engine_outcome_and_expiry_in_shared_file(monkeypatch)
     assert [p.name for p in cooldown_file().parent.iterdir() if p.name.endswith(".tmp")] == []
 
 
-def test_should_retry_engine_after_shared_cool_down_expires(monkeypatch):
+def test_should_retry_engine_after_shared_cool_down_expires(two_free_engines, monkeypatch):
     clock = [1_800_000_000.0]
     monkeypatch.setattr(search, "wall_time", lambda: clock[0])
     calls = fake_engines(monkeypatch, {"duckduckgo": failure("blocked", 202), "brave": ON_TOPIC})
@@ -458,7 +464,7 @@ def test_should_keep_cool_down_in_process_when_shared_file_is_locked(monkeypatch
     assert "Could not write shared search cool-downs exception=PermissionError" in caplog.text
 
 
-def test_should_search_normally_when_data_folder_cannot_be_used(monkeypatch, tmp_path):
+def test_should_search_normally_when_data_folder_cannot_be_used(two_free_engines, monkeypatch, tmp_path):
     blocker = tmp_path / "not-a-folder"
     blocker.write_text("x", encoding="utf-8")
     monkeypatch.setenv("SIFTFETCH_DATA", str(blocker / "data"))
@@ -468,7 +474,7 @@ def test_should_search_normally_when_data_folder_cannot_be_used(monkeypatch, tmp
     assert calls == ["duckduckgo", "brave", "brave"]
 
 
-def test_should_refuse_shared_file_that_is_a_link(monkeypatch, tmp_path):
+def test_should_refuse_shared_file_that_is_a_link(two_free_engines, monkeypatch, tmp_path):
     monkeypatch.setattr(search.saving, "is_link", lambda path: path.name == search.COOLDOWN_FILE)
     calls = fake_engines(monkeypatch, {"duckduckgo": failure("blocked", 202), "brave": ON_TOPIC})
     search.search_web(QUERY)
