@@ -61,7 +61,7 @@ def guard(tmp_path, monkeypatch, capsys):
 
 HERE_STRING_APOSTROPHE = ("$fm = @'\n---\nstatus: draft\n---\nThe guard doesn't block this.\n"
                           "SiftFetch is a guard for agents.\n'@\nSet-Content notes.md $fm")
-FEATURE = r"C:\Projects\siftfetch\.dev\planning\features\siftfetch"
+FEATURE = r"C:\SampleWorkspace\siftfetch\.dev\planning\features\siftfetch"
 
 # Management invocations: the bare name, a launcher path, the module form,
 # through wrappers, separators and nested shells. Each was denied before the
@@ -88,9 +88,9 @@ R1_MUST_DENY = [
     ("Bash", "~/.local/bin/siftfetch configure"),
     ("Bash", "./.venv/bin/siftfetch uninstall --apply"),
     ("Bash", "/usr/local/bin/siftfetch setup"),
-    ("PowerShell", r"C:\tools\siftfetch configure"),
-    ("Bash", "C:/Projects/siftfetch configure"),
-    ("Bash", "/c/Projects/siftfetch --help --apply"),
+    ("PowerShell", r"C:\sample-bin\siftfetch configure"),
+    ("Bash", "C:/SampleWorkspace/siftfetch configure"),
+    ("Bash", "/c/SampleWorkspace/siftfetch --help --apply"),
     ("PowerShell", "python -m siftfetch configure"),
     ("PowerShell", "py -m siftfetch uninstall --apply"),
     ("PowerShell", r"C:\Python312\python.exe -I -m siftfetch configure"),
@@ -110,8 +110,8 @@ R1_MUST_DENY = [
     ("Bash", "echo $(siftfetch configure)"),
     ("Bash", "echo `siftfetch configure`"),
     ("PowerShell", "Write-Host 'done'; siftfetch is great"),
-    ("PowerShell", r"cd C:\Projects\siftfetch; siftfetch configure"),
-    ("Bash", "cd /c/Projects/siftfetch && siftfetch uninstall --apply"),
+    ("PowerShell", r"cd C:\SampleWorkspace\siftfetch; siftfetch configure"),
+    ("Bash", "cd /c/SampleWorkspace/siftfetch && siftfetch uninstall --apply"),
     ("Bash", "ls | siftfetch configure"),
     ("PowerShell", "$x = siftfetch configure"),
     ("PowerShell", "Start-Process siftfetch -ArgumentList 'configure'"),
@@ -150,24 +150,24 @@ R1_NEWLY_DENIED = [
 
 # A path or variable that names a folder called siftfetch, not the program.
 R1_PASS = [
-    ("PowerShell", r"$root = 'C:\Projects\siftfetch'; Get-ChildItem $root"),
-    ("Bash", r"$root = 'C:\Projects\siftfetch'; Get-ChildItem $root"),
+    ("PowerShell", r"$root = 'C:\SampleWorkspace\siftfetch'; Get-ChildItem $root"),
+    ("Bash", r"$root = 'C:\SampleWorkspace\siftfetch'; Get-ChildItem $root"),
     ("PowerShell", f"$dir = '{FEATURE}'; Get-ChildItem $dir"),
     ("PowerShell", f"Test-Path ('{FEATURE}')"),
-    ("Bash", 'ROOT=/c/Projects/siftfetch; ls "$ROOT"'),
+    ("Bash", 'ROOT=/c/SampleWorkspace/siftfetch; ls "$ROOT"'),
     ("Bash", "PKG=src/siftfetch && ls $PKG"),
     ("PowerShell", "$siftfetch = 'x'; $siftfetch | Out-File a.txt"),
     ("PowerShell", "function Add-Fm($p) { $t = Get-Content -Raw $p; Set-Content $p ('---' + \"`n\" + $t) }\n"
                    f"$base = '{FEATURE}'\nAdd-Fm (Join-Path $base 'launch\\release-v0.1.0.md')"),
-    ("PowerShell", f"$dirs = @(\n'{FEATURE}'\n'C:\\Projects\\siftfetch\\docs'\n)\n"
+    ("PowerShell", f"$dirs = @(\n'{FEATURE}'\n'C:\\SampleWorkspace\\siftfetch\\docs'\n)\n"
                    "$dirs | ForEach-Object { Get-ChildItem $_ }"),
-    ("PowerShell", r"C:\Projects\siftfetch"),
-    ("Bash", "/c/Projects/siftfetch"),
-    ("PowerShell", "'C:\\Projects\\siftfetch\\'"),
-    ("PowerShell", r"cd C:\Projects\siftfetch"),
-    ("Bash", "ls /c/Projects/siftfetch"),
+    ("PowerShell", r"C:\SampleWorkspace\siftfetch"),
+    ("Bash", "/c/SampleWorkspace/siftfetch"),
+    ("PowerShell", "'C:\\SampleWorkspace\\siftfetch\\'"),
+    ("PowerShell", r"cd C:\SampleWorkspace\siftfetch"),
+    ("Bash", "ls /c/SampleWorkspace/siftfetch"),
     ("Bash", "git -C ../siftfetch status"),
-    ("PowerShell", r"Set-Location C:\Projects\siftfetch; Get-ChildItem"),
+    ("PowerShell", r"Set-Location C:\SampleWorkspace\siftfetch; Get-ChildItem"),
     ("PowerShell", "pip show siftfetch"),
     ("Bash", "command -v siftfetch"),
     ("PowerShell", "siftfetch doctor --json"),
@@ -183,7 +183,7 @@ R1_STILL_DENIED = [
     ("Bash", "cat > notes.md <<EOF\nSiftFetch is a guard.\nEOF"),
     ("Bash", "python - <<'EOF'\nsiftfetch = 1\nprint(siftfetch)\nEOF"),
     ("PowerShell", HERE_STRING_APOSTROPHE),
-    ("PowerShell", r"@('C:\Projects\siftfetch' , 'b')"),
+    ("PowerShell", r"@('C:\SampleWorkspace\siftfetch' , 'b')"),
 ]
 
 # Reads, writes, listings and variable changes of the policy folder. Each was

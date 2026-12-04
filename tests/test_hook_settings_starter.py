@@ -13,7 +13,7 @@ STARTER_DENY = [
     # By name, quoted or not, relative and absolute, any case.
     ("PowerShell", r'& ".\SiftFetch Settings.cmd"'),
     ("PowerShell", r"& '.\SiftFetch Settings.cmd'"),
-    ("PowerShell", r'& "C:\Projects\siftfetch\SiftFetch Settings.cmd"'),
+    ("PowerShell", r'& "C:\SampleWorkspace\siftfetch\SiftFetch Settings.cmd"'),
     ("PowerShell", r'& "$PWD\SiftFetch Settings.cmd"'),
     ("PowerShell", r'.\"SiftFetch Settings.cmd"'),
     ("PowerShell", r"& '.\siftfetch settings.CMD'"),
@@ -23,7 +23,7 @@ STARTER_DENY = [
     ("Bash", './"SiftFetch Settings.command"'),
     ("Bash", "./SiftFetch\\ Settings.command"),
     ("Bash", "'./SiftFetch Settings.command'"),
-    ("Bash", '"/c/Projects/siftfetch/SiftFetch Settings.command"'),
+    ("Bash", '"/c/SampleWorkspace/siftfetch/SiftFetch Settings.command"'),
     ("Bash", '~/src/siftfetch/"SiftFetch Settings.command"'),
     ("Bash", "./siftfetch\\ settings.COMMAND"),
     # Through cmd /c, start, call, Start-Process, Invoke-Item and explorer.
@@ -40,7 +40,7 @@ STARTER_DENY = [
     ("PowerShell", 'Invoke-Item "SiftFetch Settings.cmd"'),
     ("PowerShell", "ii '.\\SiftFetch Settings.cmd'"),
     ("PowerShell", 'explorer "SiftFetch Settings.cmd"'),
-    ("PowerShell", 'explorer.exe "C:\\Projects\\siftfetch\\SiftFetch Settings.cmd"'),
+    ("PowerShell", 'explorer.exe "C:\\SampleWorkspace\\siftfetch\\SiftFetch Settings.cmd"'),
     ("PowerShell", "powershell -Command \"& '.\\SiftFetch Settings.cmd'\""),
     ("PowerShell", "pwsh -EncodedCommand " + _encoded("& '.\\SiftFetch Settings.cmd'")),
     ("PowerShell", "iex \"& '.\\SiftFetch Settings.cmd'\""),
@@ -57,7 +57,7 @@ STARTER_DENY = [
     ("Bash", 'xdg-open "SiftFetch Settings.command"'),
     ("Bash", 'nohup "./SiftFetch Settings.command" &'),
     ("Bash", 'env "./SiftFetch Settings.command"'),
-    ("Bash", 'cd /c/Projects/siftfetch && ./"SiftFetch Settings.command"'),
+    ("Bash", 'cd /c/SampleWorkspace/siftfetch && ./"SiftFetch Settings.command"'),
     # Globs a shell expands to a starter, and the 8.3 short name.
     ("Bash", "./SiftFetch*.command"),
     ("Bash", "./Sift*"),
