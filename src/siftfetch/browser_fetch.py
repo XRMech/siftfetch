@@ -16,7 +16,8 @@ clicks, types or submits, so text on a page cannot drive it anywhere.
   else that opens a connection.
 - **Read-only browsing.** In the browser, every request's URL and headers
   are value-checked, and only GET and HEAD pass: a page read never needs to
-  send data. WebSockets are never connected.
+  send data. The opt-in visible Edge search also permits a user-activated
+  DuckDuckGo challenge submission. WebSockets are never connected.
 - **Doesn't take over the desktop.** Playwright drives the browser over its
   debugging protocol, never the OS mouse or keyboard. The window is
   off-screen, minimized or visible, per the ``window`` setting; an agent can
@@ -67,6 +68,10 @@ class BrowserFetchUnavailable(RuntimeError):
     """Browser reads are off, rate-limited, or the browser could not start."""
 
 
+class HumanVerificationIncomplete(BrowserFetchUnavailable):
+    """The human verification window was closed or timed out."""
+
+
 @dataclass(frozen=True)
 class BrowserPage:
     url: str
@@ -107,7 +112,12 @@ def _window_args(window: str) -> list[str]:
     return ["--window-size=1280,900"]
 
 
-def read_page(url: str, window: str | None = None) -> BrowserPage:
+def _verification_host(url):
+    parsed = urlsplit(url)
+    return (parsed.scheme == "https" and parsed.netloc in ("duckduckgo.com", "html.duckduckgo.com"))
+
+
+def read_page(url: str, window: str | None = None, *, human_search_query: str | None = None) -> BrowserPage:
     """Load ``url`` in a real browser and return its HTML once past any challenge.
 
     ``window`` overrides the owner's default for this read: an agent passes
@@ -138,15 +148,33 @@ def read_page(url: str, window: str | None = None) -> BrowserPage:
     except ImportError as exc:
         raise BrowserFetchUnavailable("playwright is not installed") from exc
 
+    interactive = human_search_query is not None
+    if interactive:
+        from urllib.parse import urlencode
+        expected = "https://html.duckduckgo.com/html/?" + urlencode({"q": human_search_query})
+        if url != expected or window != "visible" or settings["browser"] != "msedge":
+            raise BrowserFetchUnavailable("human verification requires a visible Edge search")
+    waiting_for_human = False
+
     def gate(route) -> None:
         request = route.request
-        if request.resource_type in _SKIPPED_RESOURCES:
+        challenge_image = (interactive and request.resource_type == "image"
+                           and _verification_host(request.url)
+                           and urlsplit(request.url).path.startswith("/assets/anomaly/"))
+        if request.resource_type in _SKIPPED_RESOURCES and not challenge_image:
             route.abort("blockedbyclient")
             return
         if request.url.startswith(("data:", "blob:")):
             route.continue_()
             return
-        if request.method.upper() not in _READ_METHODS:
+        # Chromium supplies Sec-Fetch-User on user-activated navigations.
+        # This exception covers only the provider's challenge form during a visible handoff.
+        human_submit = (waiting_for_human and request.method.upper() == "POST"
+                        and request.is_navigation_request() and _verification_host(request.url)
+                        and urlsplit(request.url).path == "/anomaly.js"
+                        and _verification_host(request.frame.url)
+                        and request.header_value("sec-fetch-user") == "?1")
+        if request.method.upper() not in _READ_METHODS and not human_submit:
             route.abort("blockedbyclient")
             return
         headers = [(f"header:{k}", v) for k, v in request.headers.items()]
@@ -191,6 +219,29 @@ def read_page(url: str, window: str | None = None) -> BrowserPage:
                     page.wait_for_load_state("networkidle", timeout=_SETTLE_MS)
                 except PlaywrightError:
                     pass  # busy pages never go idle; what has rendered is enough
+                if interactive:
+                    challenge = page.locator('[data-testid="anomaly-modal"], #challenge-form')
+                    if challenge.count():
+                        waiting_for_human = True
+                        deadline = time.monotonic() + 300
+                        retried = False
+                        while time.monotonic() < deadline:
+                            if not _verification_host(page.url):
+                                raise BrowserFetchUnavailable("left the verification provider")
+                            if (not challenge.count() and page.locator("a.result__a").count()):
+                                break
+                            if not retried and not challenge.count() and urlsplit(page.url).path == "/anomaly.js":
+                                # Some challenge responses acknowledge the submission without returning results.
+                                page.goto(url, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
+                                retried = True
+                            page.wait_for_timeout(500)
+                        else:
+                            raise HumanVerificationIncomplete("human verification timed out")
+                        waiting_for_human = False
+                    query_field = page.locator('input[name="q"]')
+                    if (not _verification_host(page.url) or not query_field.count()
+                            or query_field.first.input_value() != human_search_query):
+                        raise BrowserFetchUnavailable("search result query was not verified")
                 too_big = BrowserFetchUnavailable(
                     f"the page passed {_MAX_HTML_CHARS // 1_000_000} MB of HTML; not read")
                 # Measured in the page first, before anything copies it out.
@@ -216,4 +267,6 @@ def read_page(url: str, window: str | None = None) -> BrowserPage:
             finally:
                 browser.close()
     except PlaywrightError as exc:
+        if waiting_for_human:
+            raise HumanVerificationIncomplete("human verification interrupted") from exc
         raise BrowserFetchUnavailable(f"browser read failed: {exc}") from exc

@@ -65,7 +65,7 @@ def test_window_args(window, expect):
     assert expect in bf._window_args(window)
 
 
-def _fake_playwright(monkeypatch, html_size, content="<html><body>ok</body></html>"):
+def _fake_playwright(monkeypatch, html_size, content="<html><body>ok</body></html>", *, human_query=None):
     """A stand-in Playwright whose page reports ``html_size`` characters."""
     import sys
     import types
@@ -77,7 +77,21 @@ def _fake_playwright(monkeypatch, html_size, content="<html><body>ok</body></htm
     class Page:
         url = "http://127.0.0.1:47700/p"
 
-        def goto(self, *a, **k): pass
+        challenge_visible = True
+
+        def goto(self, url, **kwargs):
+            self.url = url
+
+        def locator(self, selector):
+            if selector.startswith("[data-testid"):
+                return types.SimpleNamespace(count=lambda: int(self.challenge_visible))
+            if selector == "a.result__a":
+                return types.SimpleNamespace(count=lambda: int(not self.challenge_visible))
+            return types.SimpleNamespace(count=lambda: 1, first=types.SimpleNamespace(input_value=lambda: human_query))
+
+        def wait_for_timeout(self, ms):
+            calls.append("waiting for user")
+            self.challenge_visible = False
         def title(self): return "Page"
         def wait_for_load_state(self, *a, **k): pass
 
@@ -141,3 +155,20 @@ def test_page_that_grows_after_measuring_is_refused(config, monkeypatch):
     _fake_playwright(monkeypatch, 100, content="<p>" + "é" * 600 + "</p>")
     with pytest.raises(bf.BrowserFetchUnavailable, match="MB of HTML"):
         bf.read_page("https://docs.example/p")
+
+def test_visible_verification_waits_and_returns_same_search(config, monkeypatch):
+    config(mode="on-wall")
+    calls = _fake_playwright(monkeypatch, 1000, human_query="local news")
+    page = bf.read_page("https://html.duckduckgo.com/html/?q=local+news",
+                        window="visible", human_search_query="local news")
+    assert calls == ["waiting for user", "content", "closed"]
+    assert page.url.endswith("q=local+news")
+
+
+def test_verification_rejects_different_query(config, monkeypatch):
+    config(mode="on-wall")
+    calls = _fake_playwright(monkeypatch, 1000, human_query="other news")
+    with pytest.raises(bf.BrowserFetchUnavailable, match="query was not verified"):
+        bf.read_page("https://html.duckduckgo.com/html/?q=local+news",
+                     window="visible", human_search_query="local news")
+    assert "content" not in calls

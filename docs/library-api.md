@@ -77,3 +77,14 @@ Use the [Python snapshot API](snapshots.md) for repeat reads, images and navigat
 The module also imports `fetch`, `bot_wall`, `list_available_sessions`, `clean_html`, `alternate_source_urls`, `site_api_urls`, `api_payload_to_markdown`, `json_to_markdown`, `present_markdown`, and dataclass `replace`. Existing imports remain available; prefer defining modules for new integrations. Fetch returns an HTTP response, cleaning helpers strings, URL helpers lists, and bot_wall a boolean. Helpers do not replace labeling and enveloping.
 
 See [policy API](api/policy.md) for matching/scan primitives. Disabling egress skips value checks only; cleaning, labels, spotlight, file protections, destination checks and independent sightings continue.
+
+## Human verification during a search
+
+Call `siftfetch.tools.human_edge_search_sync(query)` for a visible DuckDuckGo HTML search.
+It requires enabled browser reads and the Microsoft Edge channel. A detected challenge keeps
+the same temporary Edge context open for up to five minutes while the operator verifies.
+Only the provider's challenge images and a user-activated navigation POST to its challenge
+endpoint receive special handling. Requests still pass the outbound checks. On completion
+the call checks the original query and returns the scanned search-page envelope. Closing
+the window or timing out during the handoff raises `HumanVerificationIncomplete`. Ordinary
+page reads retain their existing behavior. No profile is saved across searches.

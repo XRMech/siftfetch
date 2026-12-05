@@ -73,12 +73,15 @@ def _defanged(text):
     return text if isinstance(text, injection_scan.PreparedText) else injection_scan.defang_markers(text)
 
 
-def _browser_read(url, window, max_chars, offset, mode, section, extract):
+def _browser_read(url, window, max_chars, offset, mode, section, extract, *, human_search_query=None):
     """Read a page in a real browser; returns (markdown, html), or None when
     the read could not happen or the challenge never cleared."""
     try:
-        page = browser_fetch.read_page(url, window=window)
+        options = {} if human_search_query is None else {"human_search_query": human_search_query}
+        page = browser_fetch.read_page(url, window=window, **options)
     except browser_fetch.BrowserFetchUnavailable:
+        if human_search_query is not None:
+            raise
         return None
     if page.challenged:
         return None
@@ -451,6 +454,24 @@ def fetch_url_sync(url, browser="none", max_chars=30000, offset=0, mode="content
     return _with_pace_line(wrapped, pace.note)
 
 
+def human_edge_search_sync(query: str) -> str:
+    """Open DuckDuckGo in visible Edge. Allow up to five minutes for a manual challenge."""
+    from urllib.parse import urlencode
+    from siftfetch import egress_policy
+    decision = egress_policy.check_search(query)
+    if decision.action != "allow":
+        raise egress_policy.EgressDenied(decision)
+    url = "https://html.duckduckgo.com/html/?" + urlencode({"q": query})
+    with pacing.operation() as pace:
+        pacing.search_slot("duckduckgo")
+        read = _browser_read(url, "visible", 24000, 0, "content", None, "full", human_search_query=query)
+        if not read:
+            raise browser_fetch.BrowserFetchUnavailable("human verification incomplete")
+        out, raw = read
+        wrapped = _envelope_read(out, raw, url, 0, "content", None, None)
+    return _with_pace_line(wrapped, pace.note)
+
+
 def _with_pace_line(wrapped: str, note: str | None) -> str:
     """The pacing note as a header line after the envelope's source line, never in the content."""
     if not note:
@@ -471,6 +492,10 @@ def _fetch_url_enveloped(url, browser, max_chars, offset, mode, section, extract
                          show_browser, session_kind, spotlight) -> str:
     out, raw = fetch_url_raw(url, browser, max_chars, offset, mode, section, extract,
                              show_browser, session_kind)
+    return _envelope_read(out, raw, url, offset, mode, section, spotlight)
+
+
+def _envelope_read(out, raw, url, offset, mode, section, spotlight):
     out, raw = _masked(out), _masked(raw)
     labeled, scan = label(out, raw, url=url, tool="fetch_url", spotlight=spotlight)
     _record_page_scan(out, scan)
