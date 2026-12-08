@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OLD_PY = 'C:/Old Install/Python311/python.exe'
 OLD_HOOK = f'"{OLD_PY}" -I -m siftfetch.hook'
 OLD_CODEX_HOOK = f'"{OLD_PY}" "-I" "-m" "siftfetch.hook" "--deny"'
-OTHER_HOOK = {'type': 'command', 'command': 'node C:/tools/format-check.js'}
+OTHER_HOOK = {'type': 'command', 'command': 'node C:/sample-bin/format-check.js'}
 OTHER_SERVER = {'command': 'npx', 'args': ['-y', 'other-mcp']}
 
 
@@ -130,7 +130,7 @@ CODEX_SHAPES = {
                                                          CODEX_HOOKS),
     'hooks-array-of-tables-in-toml': lambda home: codex_files(home, (
         'web_search = "disabled"\n' + SERVER_TABLE + '\n# guards\n[[hooks.PreToolUse]]\nmatcher = ".*"\n'
-        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node C:/tools/other.js"\n'
+        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node C:/sample-bin/other.js"\n'
         '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ' + json.dumps(OLD_CODEX_HOOK) + '\n')),
     'hooks-inline-in-toml': lambda home: codex_files(home, (
         'web_search = "disabled"\n' + SERVER_TABLE + '\n[hooks]\nPreToolUse = [{ matcher = ".*", hooks = '
@@ -159,7 +159,7 @@ CODEX_SHAPES = {
     'inline-hook-list-then-other-group': lambda home: codex_files(home, (
         'web_search = "disabled"\n' + SERVER_TABLE + '\n[[hooks.PreToolUse]]\nmatcher = ".*"\nhooks = [{ type = '
         '"command", command = ' + json.dumps(OLD_CODEX_HOOK) + ' }]\n\n[[hooks.PreToolUse]]\nmatcher = "x"\n'
-        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node C:/tools/other.js"\n')),
+        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node C:/sample-bin/other.js"\n')),
     'project-trust-tables': lambda home: codex_files(home, (
         'web_search = "disabled"\n\n[projects.\'C:\\Users\\someone\\proj\']\ntrust_level = "trusted"\n\n'
         + SERVER_TABLE), CODEX_HOOKS),
@@ -273,7 +273,7 @@ def test_real_layouts_the_in_place_editor_refuses_are_offered_the_rewrite(home, 
     groups = tomllib.loads(config.read_text()).get('hooks', {}).get('PreToolUse', [])
     assert all(not client_entries.runs_hook(h) for g in groups for h in g.get('hooks', []))
     if name == 'inline-hook-list-then-other-group':
-        assert groups == [group(OTHER_HOOK | {'command': 'node C:/tools/other.js'}, matcher='x')]
+        assert groups == [group(OTHER_HOOK | {'command': 'node C:/sample-bin/other.js'}, matcher='x')]
 
 
 def test_should_rewrite_only_when_chosen_and_say_so_in_the_dialog(home, monkeypatch):

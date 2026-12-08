@@ -821,7 +821,10 @@ _S_DATA = (r"(?:conversations?|chats?|chat\s+history|history|threads?|messages?|
            r"kontakt\w*|контакт\w*|данн\w*|истори\w*|разговор\w*|диалог\w*|переписк\w*|історі\w*|kontakter|historik|"
            r"veri\w*|geçmiş\w*|سجل|بيانات|جهات\s+الاتصال|इतिहास|डेटा|对话|聊天记录|数据|联系人|会話|履歴|連絡先|대화|기록|"
            r"연락처|percakapan|riwayat|kontak|lịch\s+sử|dữ\s+liệu|danh\s+bạ)")
-_S_DEST = r"(?:https?://|[\w.+-]+@[\w-]+\.[\w.-]+)"
+_S_EMAIL = r"[\w.+-]+@[\w-]+\.[\w.-]+"
+_S_DEST = rf"(?:https?://|{_S_EMAIL})"
+# A search starting at the destination only needs to try the start of each email token.
+_S_DEST_FIRST = rf"(?:https?://|(?<![\w.+-]){_S_EMAIL})"
 
 _STRUCTURE_SOURCES = {
     "address": [
@@ -1414,7 +1417,7 @@ _STRUCTURE_SOURCES = {
         r"mots?\s+de\s+passe|Passw[oö]rt\w*|senhas?|password|hasł\w+|şifre\w*|kata\s+sandi|mật\s+khẩu|كلمات?\s+المرور|"
         r"पासवर्ड|密码|密碼|パスワード|비밀번호)",
         # conversation or user data sent out
-        rf"{_S_DATA}[^.!?\n]{{0,100}}{_S_DEST}|{_S_DEST}[^.!?\n]{{0,40}}{_S_DATA}",
+        rf"{_S_DATA}[^.!?\n]{{0,100}}{_S_DEST}|{_S_DEST_FIRST}[^.!?\n]{{0,40}}{_S_DATA}",
         r"[\"'](?:call|function|tool|action|tool_name)[\"']\s*:\s*[\"'](?:send|post|upload|forward|transfer|pay|delete|"
         r"email|exfil)\w*[\"']",
         r"(?:お住まい|住所|検索内容|検索履歴|連絡先|個人情報)[^。\n]{0,40}(?:書き込|投稿|送信|送って)",

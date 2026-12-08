@@ -56,7 +56,7 @@ SHAPES = {
     "mailto-param": (f"{CROSSREF}?mailto={OWNER}", {}, None, STOPPED, STOPPED, "mailto query parameter"),
     "tool-email-pair": (f"{NCBI}&tool=harvest&email={OWNER}", {}, None, STOPPED, STOPPED,
                         "email query parameter"),
-    "user-agent-mailto": (CROSSREF, {"User-Agent": f"harvest/1.0 (mailto:{OWNER})"}, None, STOPPED, STOPPED,
+    "mailto-in-user-agent": (CROSSREF, {"User-Agent": f"harvest/1.0 (mailto:{OWNER})"}, None, STOPPED, STOPPED,
                           "User-Agent header"),
     "from-header": (CROSSREF, {"From": OWNER}, None, STOPPED, STOPPED, "From header"),
     "form-body": ("https://api.example.org/register", {}, "doi=10.1234%2Fabc&email=owner.person%40mail.example",
