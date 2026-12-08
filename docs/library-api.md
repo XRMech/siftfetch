@@ -1,7 +1,7 @@
 ---
 topic: library-api
 status: verified
-last-updated: 2026-11-24
+last-updated: 2026-12-08
 ---
 
 # Library API
@@ -80,11 +80,10 @@ See [policy API](api/policy.md) for matching/scan primitives. Disabling egress s
 
 ## Human verification during a search
 
-Call `siftfetch.tools.human_edge_search_sync(query)` for a visible DuckDuckGo HTML search.
-It requires enabled browser reads and the Microsoft Edge channel. A detected challenge keeps
-the same temporary Edge context open for up to five minutes while the operator verifies.
-Only the provider's challenge images and a user-activated navigation POST to its challenge
-endpoint receive special handling. Requests still pass the outbound checks. On completion
-the call checks the original query and returns the scanned search-page envelope. Closing
-the window or timing out during the handoff raises `HumanVerificationIncomplete`. Ordinary
-page reads retain their existing behavior. No profile is saved across searches.
+`siftfetch.tools.human_edge_search_sync(query)` requires browser reads and Microsoft Edge.
+It opens DuckDuckGo HTML in a visible, temporary profile and waits up to five minutes for
+you to solve a challenge. Only challenge images and a user-triggered navigation POST to
+the provider's challenge endpoint get special handling. Outbound checks still apply.
+The call verifies the query and returns the scanned search-page envelope. Closing Edge
+or timing out during verification raises `HumanVerificationIncomplete`. Searches share
+no profile. Ordinary page reads are unchanged.
