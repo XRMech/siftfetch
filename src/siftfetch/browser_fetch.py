@@ -43,8 +43,16 @@ from urllib.parse import urlsplit
 from siftfetch import egress_policy, egress_proxy, hidden_text, pacing
 from siftfetch.egress_policy import EgressDenied
 
-_CHALLENGE_TITLES = ("just a moment", "attention required", "please wait", "checking your browser")
+_CHALLENGE_TITLES = ("just a moment", "attention required", "please wait", "checking your browser",
+                     "verify you are human", "verifying you are human", "making sure you're not a bot",
+                     "one more step", "security check", "human verification", "are you a robot")
+# Challenge widgets that only a bot check puts on a page. Used only after a read was walled, so a
+# site's own login captcha is not mistaken for a wall on an ordinary read.
+_CHALLENGE_SELECTOR = ("#challenge-form, #challenge-stage, #challenge-running, #px-captcha, "
+                       "iframe[src*='captcha-delivery.com']")
 _CHALLENGE_WAIT_S = 20.0
+# How long a handed-off window waits for the owner to complete a bot check before it closes.
+HUMAN_WAIT_S = 1800.0
 _SETTLE_MS = 6_000
 _NAV_TIMEOUT_MS = 45_000
 _MAX_HTML_CHARS = 15_000_000  # checked in the page before content() copies it out
@@ -71,6 +79,18 @@ class BrowserFetchUnavailable(RuntimeError):
 
 class HumanVerificationIncomplete(BrowserFetchUnavailable):
     """The human verification window was closed or timed out."""
+
+
+class VerificationPending(BrowserFetchUnavailable):
+    """A visible window is open for the owner to complete this site's bot check; read again later.
+
+    ``declined`` is true when the owner closed the window or it timed out recently, so no new
+    window is opened for the site yet.
+    """
+
+    def __init__(self, message: str, *, declined: bool = False):
+        super().__init__(message)
+        self.declined = declined
 
 
 @dataclass(frozen=True)
@@ -193,9 +213,15 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
             missing, or the browser failed to start or load the page.
         pacing.PaceLimited: the shared request pace stayed full past its wait bound.
     """
+    return browse(url, window, human_search_query=human_search_query, edge_document=edge_document)
+
+
+def check_read(url: str) -> None:
+    """The checks every page read passes before it is sent: reads on, policy, pace, rate.
+
+    Raises as ``read_page`` does.
+    """
     settings = egress_policy.browser_fetch_settings()
-    if edge_document and (settings["browser"] != "msedge" or human_search_query is not None):
-        raise BrowserFetchUnavailable("document mode requires Edge")
     if settings["mode"] == "off":
         raise BrowserFetchUnavailable("browser reads are off (browser_fetch.mode)")
     decision = egress_policy.check_url(url, op="fetch", tool="browser-fetch")
@@ -204,6 +230,28 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
     # One page read is one request to its site; the page's own sub-requests are not counted.
     pacing.fetch_slot(url)
     _take_rate_slot(settings["max_per_minute"])
+
+
+def browse(url: str, window: str | None = None, *, human_search_query: str | None = None,
+           edge_document: bool = False, handoff=None) -> BrowserPage:
+    """``read_page``, plus the owner handoff ``wall_handoff`` drives.
+
+    With ``handoff``, the window is visible, and a challenge that does not clear by itself
+    is left open for the owner: ``handoff.waiting()`` is called, then the read waits up to
+    ``HUMAN_WAIT_S`` with the challenge's own requests (any method, images included) let
+    through, each still checked against the policy. Once the page is read it goes to
+    ``handoff.deliver``, and the same window then reads further URLs that
+    ``handoff.next_job(idle_seconds)`` returns (already checked by the caller) until it
+    returns None. Runs on the calling thread throughout.
+    """
+    settings = egress_policy.browser_fetch_settings()
+    if edge_document and (settings["browser"] != "msedge" or human_search_query is not None):
+        raise BrowserFetchUnavailable("document mode requires Edge")
+    if handoff is not None and (edge_document or human_search_query is not None):
+        raise ValueError("an owner handoff is a plain page read")
+    check_read(url)
+    if handoff is not None:
+        window = "visible"
 
     try:
         from playwright.sync_api import Error as PlaywrightError
@@ -224,9 +272,12 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
         if edge_document and request.is_navigation_request() and request.url != url.split("#", 1)[0]:
             route.abort("blockedbyclient")
             return
-        challenge_image = (interactive and request.resource_type == "image"
-                           and _verification_host(request.url)
-                           and urlsplit(request.url).path.startswith("/assets/anomaly/"))
+        # While the owner works a handed-off bot check, its puzzle images and answers must reach
+        # the provider. Each request is still value-checked below.
+        owner_check = waiting_for_human and handoff is not None
+        challenge_image = owner_check or (interactive and request.resource_type == "image"
+                                          and _verification_host(request.url)
+                                          and urlsplit(request.url).path.startswith("/assets/anomaly/"))
         if request.resource_type in _SKIPPED_RESOURCES and not challenge_image:
             route.abort("blockedbyclient")
             return
@@ -240,7 +291,7 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
                         and urlsplit(request.url).path == "/anomaly.js"
                         and _verification_host(request.frame.url)
                         and request.header_value("sec-fetch-user") == "?1")
-        if request.method.upper() not in _READ_METHODS and not human_submit:
+        if request.method.upper() not in _READ_METHODS and not human_submit and not owner_check:
             route.abort("blockedbyclient")
             return
         headers = [(f"header:{k}", v) for k, v in request.headers.items()]
@@ -288,14 +339,12 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
                         raise BrowserFetchUnavailable("unverified document")
                     if document.get("pdf") or document["status"] != 200:
                         return BrowserPage(url, "", "", False, **document)
-                deadline = time.monotonic() + _CHALLENGE_WAIT_S
-                while (page.title().lower().startswith(_CHALLENGE_TITLES)
-                       and time.monotonic() < deadline):
-                    page.wait_for_timeout(1_000)
-                try:
-                    page.wait_for_load_state("networkidle", timeout=_SETTLE_MS)
-                except PlaywrightError:
-                    pass  # busy pages never go idle; what has rendered is enough
+                _wait_out_challenge(page, PlaywrightError)
+                if handoff is not None and _walled(page, PlaywrightError):
+                    waiting_for_human = True
+                    handoff.waiting()
+                    _wait_for_owner(page, PlaywrightError)
+                    waiting_for_human = False
                 if interactive:
                     challenge = page.locator('[data-testid="anomaly-modal"], #challenge-form')
                     if challenge.count():
@@ -319,34 +368,105 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
                     if (not _verification_host(page.url) or not query_field.count()
                             or query_field.first.input_value() != human_search_query):
                         raise BrowserFetchUnavailable("search result query was not verified")
-                too_big = BrowserFetchUnavailable(
-                    f"the page passed {_MAX_HTML_CHARS // 1_000_000} MB of HTML; not read")
-                # Measured in the page first, before anything copies it out.
-                if page.evaluate("document.documentElement.outerHTML.length") > _MAX_HTML_CHARS:
-                    raise too_big
-                try:
-                    # Tag text the reader can't see, using the browser's final
-                    # computed styles; hidden_text reads the tags.
-                    page.evaluate(hidden_text.BROWSER_SCRIPT, hidden_text.BROWSER_ATTR)
-                except PlaywrightError:
-                    pass  # static detection still runs on the HTML
                 if edge_document and (document.get("error") or page.url != url):
                     raise BrowserFetchUnavailable("unexpected document navigation")
-                title = page.title()
-                html = page.content()
-                # Again in bytes: the page's scripts can grow it in between.
-                if len(html.encode("utf-8")) > _MAX_HTML_CHARS:
-                    raise too_big
-                return BrowserPage(
-                    url=page.url,
-                    html=html,
-                    title=title,
-                    challenged=title.lower().startswith(_CHALLENGE_TITLES),
-                    **document,
-                )
+                result = _capture(page, document, PlaywrightError)
+                if handoff is None:
+                    return result
+                handoff.deliver(result)
+                _serve(page, handoff, PlaywrightError)
+                return result
             finally:
                 browser.close()
     except PlaywrightError as exc:
         if waiting_for_human:
             raise HumanVerificationIncomplete("human verification interrupted") from exc
         raise BrowserFetchUnavailable(f"browser read failed: {exc}") from exc
+
+
+def _wait_out_challenge(page, playwright_error) -> None:
+    """Give a challenge that clears by itself in a real browser its time, then let the page settle."""
+    deadline = time.monotonic() + _CHALLENGE_WAIT_S
+    while (page.title().lower().startswith(_CHALLENGE_TITLES)
+           and time.monotonic() < deadline):
+        page.wait_for_timeout(1_000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=_SETTLE_MS)
+    except playwright_error:
+        pass  # busy pages never go idle; what has rendered is enough
+
+
+def _walled(page, playwright_error) -> bool:
+    """Whether the page still shows a bot check (its title or a challenge widget)."""
+    if page.is_closed():
+        raise HumanVerificationIncomplete("the verification window was closed")
+    try:
+        return (page.title().lower().startswith(_CHALLENGE_TITLES)
+                or page.locator(_CHALLENGE_SELECTOR).count() > 0)
+    except playwright_error:
+        if page.is_closed():
+            raise HumanVerificationIncomplete("the verification window was closed") from None
+        return True  # mid-navigation: the check is still going on
+
+
+def _wait_for_owner(page, playwright_error) -> None:
+    """Hold the window open until the owner clears the check, the window closes or time runs out."""
+    deadline = time.monotonic() + HUMAN_WAIT_S
+    while _walled(page, playwright_error):
+        if time.monotonic() >= deadline:
+            raise HumanVerificationIncomplete("human verification timed out")
+        page.wait_for_timeout(1_000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=_SETTLE_MS)
+    except playwright_error:
+        pass
+
+
+def _capture(page, document: dict, playwright_error) -> BrowserPage:
+    """The page as it stands, size-checked, with hidden text tagged."""
+    too_big = BrowserFetchUnavailable(
+        f"the page passed {_MAX_HTML_CHARS // 1_000_000} MB of HTML; not read")
+    # Measured in the page first, before anything copies it out.
+    if page.evaluate("document.documentElement.outerHTML.length") > _MAX_HTML_CHARS:
+        raise too_big
+    try:
+        # Tag text the reader can't see, using the browser's final
+        # computed styles; hidden_text reads the tags.
+        page.evaluate(hidden_text.BROWSER_SCRIPT, hidden_text.BROWSER_ATTR)
+    except playwright_error:
+        pass  # static detection still runs on the HTML
+    title = page.title()
+    html = page.content()
+    # Again in bytes: the page's scripts can grow it in between.
+    if len(html.encode("utf-8")) > _MAX_HTML_CHARS:
+        raise too_big
+    return BrowserPage(
+        url=page.url,
+        html=html,
+        title=title,
+        challenged=title.lower().startswith(_CHALLENGE_TITLES),
+        **document,
+    )
+
+
+# A window the owner cleared stays open this long after its last read, so further pages of the
+# site are read with the clearance instead of meeting the check again.
+SESSION_IDLE_S = 600.0
+
+
+def _serve(page, handoff, playwright_error) -> None:
+    """Read each further URL the handoff passes, in the cleared window, until it has none.
+
+    A failure on one URL goes to that URL's caller; a closed window ends the session.
+    """
+    while (url := handoff.next_job(SESSION_IDLE_S)) is not None:
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
+            _wait_out_challenge(page, playwright_error)
+            handoff.deliver(_capture(page, {}, playwright_error))
+        except BrowserFetchUnavailable as exc:
+            handoff.deliver(exc)
+        except playwright_error as exc:
+            if page.is_closed():
+                raise
+            handoff.deliver(BrowserFetchUnavailable(f"browser read failed: {exc}"))

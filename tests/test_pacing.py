@@ -205,6 +205,30 @@ def test_should_cap_keyed_searches_per_utc_day_without_waiting(pacer, clock, hom
     assert stored()["keyed"] == {"brave_api": 1}
 
 
+def test_should_cap_keyed_searches_per_utc_month_and_reset_next_month(pacer, clock, home):
+    clock.now = 1_798_675_200.0  # 2026-12-31 00:00 UTC
+    limits(home, keyed_search_per_month=2, search_per_minute=100, max_wait_seconds=30)
+    pacer.search("brave_api", keyed=True)
+    clock.now += 120
+    pacer.search("brave_api", keyed=True)
+    clock.now += 120
+    with pytest.raises(pacing.PaceLimited) as caught:
+        pacer.search("brave_api", keyed=True)
+    assert clock.sleeps == [] and caught.value.limit == "keyed_monthly"
+    assert "2 keyed search API calls this month (UTC) (limit 2 a month)" in caught.value.message
+    assert 86000 < caught.value.retry_after < 86400  # the new month starts at midnight
+    assert stored()["month"] == "2026-12" and stored()["keyed_month"] == {"brave_api": 2}
+    clock.now += 86400
+    pacer.search("brave_api", keyed=True)
+    assert stored()["month"] == "2027-01" and stored()["keyed_month"] == {"brave_api": 1}
+
+
+def test_should_rank_a_spent_keyed_provider_last(pacer, home):
+    limits(home, keyed_search_per_month=1, search_per_minute=100)
+    pacer.search("brave_api", keyed=True)
+    assert pacer.search_order(("brave_api", "duckduckgo"), rotate=False) == ("duckduckgo", "brave_api")
+
+
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8080/x", "http://localhost:9/x", "http://[::1]:9/x",
                                  "http://app.localhost/x"])
 def test_should_never_pace_loopback(pacer, home, url):
@@ -352,21 +376,36 @@ def test_should_refuse_a_linked_state_file_and_count_in_process(pacer, home, tmp
 
 def test_should_use_the_defaults_when_pacing_is_not_set(home):
     assert egress_policy.pacing_settings() == egress_policy.PACING_DEFAULTS
-    assert egress_policy.PACING_DEFAULTS == {"search_per_minute": 6, "site_per_minute": 12,
-                                             "overall_per_minute": 60, "keyed_search_per_day": 30,
-                                             "max_wait_seconds": 5}
+    assert egress_policy.PACING_DEFAULTS == {"search_per_minute": 12, "site_per_minute": 12,
+                                             "overall_per_minute": 600, "keyed_search_per_day": 1000,
+                                             "keyed_search_per_month": 1000, "max_wait_seconds": 5}
 
 
 def test_should_let_the_owner_raise_limits(home):
-    limits(home, site_per_minute=200, overall_per_minute=600)
+    limits(home, site_per_minute=200, overall_per_minute=1200)
     assert egress_policy.pacing_settings()["site_per_minute"] == 200
-    assert egress_policy.pacing_settings()["search_per_minute"] == 6
+    assert egress_policy.pacing_settings()["overall_per_minute"] == 1200
+
+
+def test_should_pace_each_search_engine_like_a_site_unless_set_on_its_own(home):
+    limits(home, site_per_minute=30)
+    assert egress_policy.pacing_settings()["search_per_minute"] == 30
+    limits(home, site_per_minute=600)
+    assert egress_policy.pacing_settings()["search_per_minute"] == 120  # its own upper bound
+    limits(home, site_per_minute=30, search_per_minute=4)
+    assert egress_policy.pacing_settings()["search_per_minute"] == 4
+
+
+def test_should_let_many_sites_go_at_once_under_the_default_ceiling(pacer, clock, home):
+    for index in range(100):
+        pacer.fetch(f"https://site{index}.example/")
+    assert clock.sleeps == [] and len(stored()["events"]["overall"]) == 100
 
 
 @pytest.mark.parametrize("pace", [{"site_per_minute": 0}, {"site_per_minute": -1}, {"site_per_minute": 1.5},
                                   {"site_per_minute": True}, {"site_per_minute": "12"},
                                   {"overall_per_minute": 10**9}, {"max_wait_seconds": 31},
-                                  {"keyed_search_per_day": 0}, {"burst": 3}, []])
+                                  {"keyed_search_per_day": 0}, {"keyed_search_per_month": 0}, {"burst": 3}, []])
 def test_should_reject_zero_absurd_or_unknown_pacing_values(home, pace):
     write_policy(home, pacing=pace)
     with pytest.raises(egress_policy.PolicyError) as caught:
@@ -377,7 +416,8 @@ def test_should_reject_zero_absurd_or_unknown_pacing_values(home, pace):
 def test_should_show_the_limits_in_policy_status_as_numbers_only(home):
     limits(home, site_per_minute=20)
     status = tools.policy_status()
-    assert status["config"]["pacing"] == {**egress_policy.PACING_DEFAULTS, "site_per_minute": 20}
+    assert status["config"]["pacing"] == {**egress_policy.PACING_DEFAULTS, "site_per_minute": 20,
+                                          "search_per_minute": 20}
     assert all(type(v) is int for v in status["config"]["pacing"].values())
 
 

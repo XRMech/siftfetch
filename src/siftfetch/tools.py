@@ -30,7 +30,8 @@ from urllib.parse import urlsplit
 import httpx
 from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException as SearchTimeout
 
-from siftfetch import browser_fetch, documents, injection_scan, pacing, saving, search_failures, site_cases
+from siftfetch import (browser_fetch, documents, injection_scan, pacing, saving, search_failures, site_cases,
+                       wall_handoff)
 from siftfetch.cleaner import (
     _JS_PAGE_WORDS,
     _word_count,
@@ -73,12 +74,20 @@ def _defanged(text):
     return text if isinstance(text, injection_scan.PreparedText) else injection_scan.defang_markers(text)
 
 
-def _browser_read(url, window, max_chars, offset, mode, section, extract, *, human_search_query=None):
+def _browser_read(url, window, max_chars, offset, mode, section, extract, *, human_search_query=None,
+                  walled=False):
     """Read a page in a real browser; returns (markdown, html), or None when
-    the read could not happen or the challenge never cleared."""
+    the read could not happen or the challenge never cleared. With ``walled``
+    the check may be handed to the owner (``wall_handoff``), and
+    ``VerificationPending`` is raised while it waits for them."""
     try:
-        options = {} if human_search_query is None else {"human_search_query": human_search_query}
-        page = browser_fetch.read_page(url, window=window, **options)
+        if walled:
+            page = wall_handoff.read_walled(url)
+        else:
+            options = {} if human_search_query is None else {"human_search_query": human_search_query}
+            page = browser_fetch.read_page(url, window=window, **options)
+    except browser_fetch.VerificationPending:
+        raise
     except browser_fetch.BrowserFetchUnavailable:
         if human_search_query is not None:
             raise
@@ -122,7 +131,11 @@ def _wall_recovery(url, status, max_chars, offset, mode, section, extract, failu
                           offset=offset, mode=mode, section=section), ""
     if _browser_wanted(url, walled=True):
         failure_origin = None
-        read = _browser_read(url, None, max_chars, offset, mode, section, extract)
+        try:
+            read = _browser_read(url, None, max_chars, offset, mode, section, extract, walled=True)
+        except browser_fetch.VerificationPending as pending:
+            label = "BOT WALL, OWNER DECLINED" if pending.declined else "BOT WALL, OWNER CHECK OPEN"
+            return f"*[{label}: {url} answered with an anti-bot block (HTTP {status}). {pending}]*", ""
         if read:
             return read
     if failure_origin and status in (403, 429, 503):

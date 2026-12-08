@@ -804,17 +804,26 @@ def browser_fetch_settings() -> dict:
 
 
 # Request pacing (``pacing`` in the config), shared by every SiftFetch process. Per-minute
-# limits use a sliding one-minute window; the keyed limit counts UTC days. See siftfetch.pacing.
-PACING_DEFAULTS = {"search_per_minute": 6, "site_per_minute": 12, "overall_per_minute": 60,
-                   "keyed_search_per_day": 30, "max_wait_seconds": 5}
+# limits use a sliding one-minute window; the keyed limits count UTC days and UTC calendar
+# months. See siftfetch.pacing. The per-site limit is the politeness control: each search
+# engine is a site of its own, so search_per_minute follows site_per_minute unless set.
+# overall_per_minute is only a safety ceiling against a runaway loop across many sites.
+# The keyed defaults match a 1,000-a-month free API allowance (Brave Search); keyed
+# providers are a last-resort fallback, so the monthly count is the real budget.
+PACING_DEFAULTS = {"search_per_minute": 12, "site_per_minute": 12, "overall_per_minute": 600,
+                   "keyed_search_per_day": 1000, "keyed_search_per_month": 1000, "max_wait_seconds": 5}
 # Allowed values. Zero would switch a route off; the upper bounds are far past any research pace,
 # and max_wait_seconds stays well under MCP clients' tool-call timeouts.
 PACING_RANGES = {"search_per_minute": (1, 120), "site_per_minute": (1, 600), "overall_per_minute": (1, 3000),
-                 "keyed_search_per_day": (1, 100_000), "max_wait_seconds": (1, 30)}
+                 "keyed_search_per_day": (1, 100_000), "keyed_search_per_month": (1, 1_000_000),
+                 "max_wait_seconds": (1, 30)}
 
 
 def pacing_settings() -> dict:
     """The owner's pacing limits, numbers only; each key not set takes its default.
+
+    ``search_per_minute`` not set follows ``site_per_minute`` (capped to its own
+    range), since every search engine is one site.
 
     The config load already rejects a bad value, naming the field; a config that
     cannot be read gives the defaults, since no request could pass the egress
@@ -830,6 +839,8 @@ def pacing_settings() -> dict:
         low, high = PACING_RANGES[key]
         value = raw.get(key, default)
         settings[key] = value if type(value) is int and low <= value <= high else default
+    if "search_per_minute" not in raw:
+        settings["search_per_minute"] = min(settings["site_per_minute"], PACING_RANGES["search_per_minute"][1])
     return settings
 
 

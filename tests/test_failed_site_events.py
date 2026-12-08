@@ -215,6 +215,6 @@ def test_private_browser_redirect_and_recovery_scans_cannot_name_a_candidate(eve
         tools.fetch_url_sync(ORIGIN + path)
     tools.fetch_url_sync(ORIGIN + "public", browser="edge")
     monkeypatch.setattr(tools.browser_fetch, "wanted", lambda *args, **kwargs: True)
-    monkeypatch.setattr(tools, "_browser_read", lambda *args: (SAMPLE, SAMPLE))
+    monkeypatch.setattr(tools, "_browser_read", lambda *args, **kwargs: (SAMPLE, SAMPLE))
     tools.fetch_url_sync(ORIGIN + "public")
     assert site_cases.review("candidate") == []
