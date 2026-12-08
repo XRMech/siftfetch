@@ -32,6 +32,7 @@ through 5 of 6.
 
 from __future__ import annotations
 
+import base64
 import collections
 import re
 import threading
@@ -78,6 +79,65 @@ class BrowserPage:
     html: str
     title: str
     challenged: bool  # still on a challenge page when the wait ran out
+    status: int | None = None
+    retry_after: str | None = None
+    pdf: bytes | None = None
+
+
+def _edge_document(page, url):
+    """Observe the main response inside Edge. Never refetch or follow a redirect."""
+    session = page.context.new_cdp_session(page)
+    frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+    result = {}
+
+    def inspect(event):
+        token = {"requestId": event["requestId"]}
+        if event.get("frameId") != frame:
+            session.send("Fetch.continueRequest", token)
+            return
+        try:
+            if event["request"]["url"] != url.split("#", 1)[0] or result:
+                result["error"] = "unexpected document navigation"
+                return
+            status = event.get("responseStatusCode")
+            headers = {h["name"].lower(): h["value"] for h in event.get("responseHeaders", [])}
+            result.update(status=status, retry_after=headers.get("retry-after"))
+            if status != 200:
+                return
+            mime = headers.get("content-type", "").split(";")[0].strip().lower()
+            if mime in ("text/html", "application/xhtml+xml"):
+                session.send("Fetch.continueRequest", token)
+                return
+            if mime not in ("application/pdf", "application/x-pdf", "application/octet-stream", ""):
+                result["error"] = "unsupported document type"
+                return
+            handle = session.send("Fetch.takeResponseBodyAsStream", token)["stream"]
+            try:
+                buf = bytearray()
+                while len(buf) <= 8_000_000:
+                    part = session.send("IO.read", {"handle": handle, "size": 65536})
+                    buf.extend(base64.b64decode(part["data"]) if part.get("base64Encoded")
+                               else part["data"].encode())
+                    if len(buf) > 8_000_000:
+                        break
+                    if part["eof"]:
+                        if buf.startswith(b"%PDF-"):
+                            result["pdf"] = bytes(buf)
+                        else:
+                            result["error"] = "invalid PDF"
+                        return
+                result["error"] = "PDF exceeds 8 MB"
+            finally:
+                session.send("IO.close", {"handle": handle})
+        except Exception:
+            result["error"] = "document read failed"
+        finally:
+            if result.get("error") or result.get("pdf") or result.get("status") != 200:
+                session.send("Fetch.failRequest", dict(token, errorReason="Aborted"))
+
+    session.on("Fetch.requestPaused", inspect)
+    session.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Response"}]})
+    return result
 
 
 def wanted(url: str, walled: bool) -> bool:
@@ -117,7 +177,8 @@ def _verification_host(url):
     return (parsed.scheme == "https" and parsed.netloc in ("duckduckgo.com", "html.duckduckgo.com"))
 
 
-def read_page(url: str, window: str | None = None, *, human_search_query: str | None = None) -> BrowserPage:
+def read_page(url: str, window: str | None = None, *, human_search_query: str | None = None,
+              edge_document: bool = False) -> BrowserPage:
     """Load ``url`` in a real browser and return its HTML once past any challenge.
 
     ``window`` overrides the owner's default for this read: an agent passes
@@ -133,6 +194,8 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
         pacing.PaceLimited: the shared request pace stayed full past its wait bound.
     """
     settings = egress_policy.browser_fetch_settings()
+    if edge_document and (settings["browser"] != "msedge" or human_search_query is not None):
+        raise BrowserFetchUnavailable("document mode requires Edge")
     if settings["mode"] == "off":
         raise BrowserFetchUnavailable("browser reads are off (browser_fetch.mode)")
     decision = egress_policy.check_url(url, op="fetch", tool="browser-fetch")
@@ -158,6 +221,9 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
 
     def gate(route) -> None:
         request = route.request
+        if edge_document and request.is_navigation_request() and request.url != url.split("#", 1)[0]:
+            route.abort("blockedbyclient")
+            return
         challenge_image = (interactive and request.resource_type == "image"
                            and _verification_host(request.url)
                            and urlsplit(request.url).path.startswith("/assets/anomaly/"))
@@ -210,7 +276,18 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
                 context.route("**/*", gate)
                 context.route_web_socket(re.compile(".*"), gate_socket)
                 page = context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
+                document = _edge_document(page, url) if edge_document else {}
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
+                except PlaywrightError:
+                    if not document.get("status") or document.get("error") or (
+                            document["status"] == 200 and not document.get("pdf")):
+                        raise
+                if edge_document:
+                    if document.get("error") or not document.get("status"):
+                        raise BrowserFetchUnavailable("unverified document")
+                    if document.get("pdf") or document["status"] != 200:
+                        return BrowserPage(url, "", "", False, **document)
                 deadline = time.monotonic() + _CHALLENGE_WAIT_S
                 while (page.title().lower().startswith(_CHALLENGE_TITLES)
                        and time.monotonic() < deadline):
@@ -253,6 +330,8 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
                     page.evaluate(hidden_text.BROWSER_SCRIPT, hidden_text.BROWSER_ATTR)
                 except PlaywrightError:
                     pass  # static detection still runs on the HTML
+                if edge_document and (document.get("error") or page.url != url):
+                    raise BrowserFetchUnavailable("unexpected document navigation")
                 title = page.title()
                 html = page.content()
                 # Again in bytes: the page's scripts can grow it in between.
@@ -263,6 +342,7 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
                     html=html,
                     title=title,
                     challenged=title.lower().startswith(_CHALLENGE_TITLES),
+                    **document,
                 )
             finally:
                 browser.close()

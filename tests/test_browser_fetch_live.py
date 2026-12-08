@@ -204,3 +204,29 @@ def test_worker_requests_are_value_checked_in_the_browser(probe, monkeypatch):
     hits = _hits(page_port)
     assert "/clean-from-worker" in hits  # control: the worker ran and could fetch
     assert not any(p.startswith("/from-worker") for p in hits)
+
+
+@pytest.mark.parametrize("kind", ["html", "pdf", "blocked", "redirect"])
+def test_edge_document(probe, monkeypatch, kind):
+    url, port, sink = probe
+    data = b"%PDF-1.7 synthetic" if kind == "pdf" else b"<html><body><script>document.body.innerText='rendered'</script></body></html>"
+
+    def serve(self):
+        self._record()
+        self.send_response({"blocked": 429, "redirect": 302}.get(kind, 200))
+        self.send_header("Content-Type", "application/pdf" if kind == "pdf" else "text/html")
+        if kind == "redirect":
+            self.send_header("Location", "/other")
+        self.send_header("Retry-After", "90")
+        self.end_headers()
+        self.wfile.write(data)
+
+    monkeypatch.setattr(_Recorder, "do_GET", serve)
+    result = bf.read_page(url, edge_document=True)
+    assert result.status == {"blocked": 429, "redirect": 302}.get(kind, 200)
+    assert result.retry_after == "90"
+    if kind == "pdf":
+        assert result.pdf == data and not result.html
+    if kind == "html":
+        assert "rendered" in result.html and "<script>" not in result.html
+    assert "/other" not in _hits(port) and not _hits(sink)
