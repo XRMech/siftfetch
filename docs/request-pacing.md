@@ -32,6 +32,8 @@ The call waits for the next free slot, up to `max_wait_seconds` for the whole to
 ## Bot walls
 With `browser_fetch.mode` on ([configuration](configuration.md#config-keys)), a page that answers with a bot wall opens in a visible window. A check that clears by itself is read at once. One that needs a person stays open for you for up to 30 minutes, while the agent gets a `BOT WALL, OWNER CHECK OPEN` note telling it to carry on and read the URL again later. During that wait the check's own requests (any method, images included) are let through, each still checked against your protected values. Once you clear it, the page is kept for the agent's next read, and the window reads further pages of that site with the clearance until it sits idle for 10 minutes. Closing the window, or letting it time out, stops new windows for that site for 15 minutes (`BOT WALL, OWNER DECLINED`). Each agent session opens at most four such windows.
 
+Restriction pages with no visible verification control return a bot-wall message so research can continue elsewhere. Later reads in a cleared window can ask for verification again if the site presents a new control.
+
 ## Changing the limits
 Raise or lower a limit under `pacing` in `config.json` in your editor. Zero, non-integers and out-of-range values fail closed, naming the field. `policy_status` shows `config.pacing` as numbers; no tool or tightening command changes it.
 

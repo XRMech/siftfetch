@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 import httpx
 from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException as SearchTimeout
 
-from siftfetch import (browser_fetch, documents, injection_scan, pacing, saving, search_failures, site_cases,
+from siftfetch import (browser_fetch, collaboration, documents, injection_scan, pacing, saving, search_failures, site_cases,
                        wall_handoff)
 from siftfetch.cleaner import (
     _JS_PAGE_WORDS,
@@ -44,7 +44,7 @@ from siftfetch.cleaner import (
 )
 from siftfetch.downloader import download_to_staging as _download_to_staging
 from siftfetch.downloader import DownloadRejected
-from siftfetch.fetcher import FetchBudgetExceeded, _public_read_origin, bot_wall, fetch, list_available_sessions
+from siftfetch.fetcher import FetchBudgetExceeded, _access_restricted, _public_read_origin, bot_wall, fetch, list_available_sessions
 from siftfetch.egress_policy import Decision, EgressDenied, PolicyError
 from siftfetch.search import SearchBlocked
 from siftfetch.search import search_web as _transport_search_web
@@ -75,21 +75,30 @@ def _defanged(text):
 
 
 def _browser_read(url, window, max_chars, offset, mode, section, extract, *, human_search_query=None,
-                  walled=False):
+                  walled=False, research_session=None):
     """Read a page in a real browser; returns (markdown, html), or None when
     the read could not happen or the challenge never cleared. With ``walled``
     the check may be handed to the owner (``wall_handoff``), and
     ``VerificationPending`` is raised while it waits for them."""
     try:
-        if walled:
+        if research_session is not None:
+            page = browser_fetch.browse(url, research_session=research_session)
+        elif walled:
             page = wall_handoff.read_walled(url)
         else:
             options = {} if human_search_query is None else {"human_search_query": human_search_query}
             page = browser_fetch.read_page(url, window=window, **options)
-    except browser_fetch.VerificationPending:
+            if page.challenged and human_search_query is None:
+                page = wall_handoff.read_walled(url)
+    except (browser_fetch.VerificationPending, browser_fetch.AccessRestricted):
         raise
+    except browser_fetch.HumanVerificationIncomplete as exc:
+        if human_search_query is not None or research_session is not None:
+            raise
+        raise browser_fetch.VerificationPending("The verification window closed or timed out. "
+                                                "Continue with another source.", declined=True) from exc
     except browser_fetch.BrowserFetchUnavailable:
-        if human_search_query is not None:
+        if human_search_query is not None or research_session is not None:
             raise
         return None
     if page.challenged:
@@ -98,6 +107,13 @@ def _browser_read(url, window, max_chars, offset, mode, section, extract, *, hum
         "*[Read with a real browser (fresh profile, no logins); a plain "
         "fetch of this page is refused or not attempted.]*\n\n"
     )
+    if research_session is not None:
+        header = "*[Read with the dedicated Edge research profile.]*\n\n"
+    if getattr(page, "blocked_dependencies", ()):
+        header += ("*[Some page requests were blocked locally. Content may be incomplete. "
+                   + ", ".join(page.blocked_dependencies) + ".]*\n\n")
+        if research_session is None and human_search_query is None:
+            collaboration.diagnostic(url, "policy")
     out = clean_html(page.html, url=page.url, max_chars=max_chars, offset=offset,
                      mode=mode, section=section, extract=extract)
     read = injection_scan.PreparedText(header + out, source_url=page.url)
@@ -136,6 +152,8 @@ def _wall_recovery(url, status, max_chars, offset, mode, section, extract, failu
         except browser_fetch.VerificationPending as pending:
             label = "BOT WALL, OWNER DECLINED" if pending.declined else "BOT WALL, OWNER CHECK OPEN"
             return f"*[{label}: {url} answered with an anti-bot block (HTTP {status}). {pending}]*", ""
+        except browser_fetch.AccessRestricted as restriction:
+            return f"*[BOT WALL: {restriction}]*", ""
         if read:
             return read
     if failure_origin and status in (403, 429, 503):
@@ -181,18 +199,56 @@ def _record_page_scan(text, scan, *, captured_at=None):
 
 def _fetch_url_raw(url, browser, max_chars, offset, mode, section, extract,
                    show_browser, session_kind, on_direct_html=None):
+    if mode == "sources":
+        from siftfetch.research_sources import discover
+        return discover(url), ""
+    if browser == "edge-research":
+        try:
+            return (_browser_read(url, "visible", max_chars, offset, mode, section, extract,
+                                  research_session=session_kind)
+                    or ("*[BOT WALL: The research page is restricted. Continue with another source.]*", ""))
+        except browser_fetch.AccessRestricted as restriction:
+            return f"*[BOT WALL: {restriction}]*", ""
     attempted_browser = show_browser or _browser_wanted(url, walled=False)
     anonymous = not attempted_browser and browser == "none"
+    if anonymous and collaboration.enabled() and wall_handoff.has_window(url) and _browser_wanted(url, walled=True):
+        from siftfetch import egress_policy
+        decision = egress_policy.check_url(url)
+        if decision.action != "allow":
+            raise EgressDenied(decision)
+        try:
+            read = _browser_read(url, None, max_chars, offset, mode, section, extract, walled=True)
+        except browser_fetch.VerificationPending as pending:
+            return f"*[Verification pending. {pending}]*", ""
+        except browser_fetch.AccessRestricted as restriction:
+            return f"*[Access restricted. {restriction}]*", ""
+        return read or ("*[Verification window unavailable. Continue elsewhere.]*", "")
     if attempted_browser:
-        read = _browser_read(url, "visible" if show_browser else None,
-                             max_chars, offset, mode, section, extract)
+        try:
+            read = _browser_read(url, "visible" if show_browser else None,
+                                 max_chars, offset, mode, section, extract)
+        except browser_fetch.AccessRestricted as restriction:
+            return f"*[BOT WALL: {restriction}]*", ""
+        except browser_fetch.VerificationPending as pending:
+            label = "BOT WALL, OWNER DECLINED" if pending.declined else "BOT WALL, OWNER CHECK OPEN"
+            return f"*[{label}: {pending}]*", ""
         if read:
             return read
     try:
-        resp = fetch(url, browser=browser, session_kind=session_kind)
+        if anonymous and collaboration.enabled():
+            resp = collaboration.read(
+                url, lambda target: fetch(target, browser=browser, session_kind=session_kind))
+            if isinstance(resp, str):
+                return f"*[Research paused. {resp}]*", ""
+        else:
+            resp = fetch(url, browser=browser, session_kind=session_kind)
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         origin = _public_read_origin(exc.response) if anonymous else None
+        if _access_restricted(exc.response.text):
+            if origin and status in (403, 429, 503):
+                site_cases.record_failure(origin, "bot_wall")
+            return "*[BOT WALL: The site temporarily restricted access. Continue with another source.]*", ""
         if not bot_wall(status, exc.response.text):
             if origin:
                 site_cases.record_failure(origin, "http_error")
@@ -210,6 +266,8 @@ def _fetch_url_raw(url, browser, max_chars, offset, mode, section, extract,
     if document is not None:
         return present_markdown(document, max_chars=max_chars, offset=offset,
                                 mode=mode, section=section), ""
+    if _access_restricted(resp.text):
+        return "*[BOT WALL: The site temporarily restricted access. Continue with another source.]*", ""
     if bot_wall(resp.status_code, resp.text):
         return _wall_recovery(url, resp.status_code, max_chars, offset, mode, section,
                               extract, origin)
@@ -219,6 +277,8 @@ def _fetch_url_raw(url, browser, max_chars, offset, mode, section, extract,
     # help. Follow the alternate sources instead: verified per-site rewrites
     # first, then conventional probes (.md/.txt/.json/llms.txt/print view).
     if not getattr(out, "thin_page", False):
+        if getattr(resp, "extensions", {}).get("research_reused") and hasattr(out, "__dict__"):
+            out.research_reused = resp.extensions["research_capture"]
         if anonymous:
             _mark_public_page(out, resp)
         if on_direct_html is not None:
@@ -253,6 +313,8 @@ def _fetch_url_raw(url, browser, max_chars, offset, mode, section, extract,
         tried.append(f"{candidate} (thin)")
     if origin:
         site_cases.record_failure(origin, "thin_page")
+    if anonymous:
+        collaboration.diagnostic(url, "thin")
     fallback = injection_scan.PreparedText(_defanged(out) + (
         f"\n\n*[Alternate sources tried and rejected: {injection_scan.safe_metadata('; '.join(tried))}. "
         f"This page likely needs a real-browser read.]*"
@@ -464,7 +526,12 @@ def fetch_url_sync(url, browser="none", max_chars=30000, offset=0, mode="content
     with pacing.operation() as pace:
         wrapped = _fetch_url_enveloped(url, browser, max_chars, offset, mode, section, extract,
                                        show_browser, session_kind, spotlight)
-    return _with_pace_line(wrapped, pace.note)
+    note = pace.note
+    ready = wall_handoff.ready_sites() if collaboration.enabled() else []
+    if ready:
+        notice = "Verification complete for " + ", ".join(ready) + ". Resume the original URL in this session."
+        note = "\n".join(filter(None, (note, notice)))
+    return _with_pace_line(wrapped, note)
 
 
 def human_edge_search_sync(query: str) -> str:
@@ -515,7 +582,10 @@ def _envelope_read(out, raw, url, offset, mode, section, spotlight):
     if _partial_read(out, offset, mode, section):
         noted = labeled + "\n\n" + _WINDOW_NOTE
         labeled = injection_scan.LabeledText(noted) if isinstance(labeled, injection_scan.LabeledText) else noted
-    return injection_scan.envelope(labeled, url, scan)
+    envelope = injection_scan.envelope(labeled, url, scan)
+    if getattr(out, "research_reused", None):
+        return _with_pace_line(envelope, f"Reused public HTML captured at {out.research_reused}.")
+    return envelope
 
 
 # The header fields keep their meaning for a cut read: risk grades the part

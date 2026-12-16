@@ -52,6 +52,7 @@ def no_owner_sightings(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolated_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIFTFETCH_RESEARCH_KEY", raising=False)
     monkeypatch.setenv("SIFTFETCH_HOME", str(tmp_path / "isolated-policy"))
     monkeypatch.setenv("SIFTFETCH_DATA", str(tmp_path / "isolated-data"))
     monkeypatch.delenv("SIFTFETCH_DOWNLOAD_DIR", raising=False)

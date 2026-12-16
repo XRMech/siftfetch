@@ -25,6 +25,69 @@ pytest.importorskip("playwright")
 
 EMAIL = "jordan.tv.canary@example.net"
 
+
+def test_dedicated_profile_reads_saved_sign_in_after_edge_restarts(tmp_path, monkeypatch):
+    """Two real Edge launches. A synthetic publisher is fulfilled in-process."""
+    from playwright.sync_api import Route, sync_playwright
+    from siftfetch import tools
+    from siftfetch.egress_proxy import EgressProxy
+
+    url = "https://publisher.example/paper"
+    monkeypatch.setenv("SIFTFETCH_HOME", str(tmp_path))
+    (tmp_path / "config.json").write_text(json.dumps({
+        "browser_fetch": {"mode": "on-wall"}, "cookie_origins": ["https://publisher.example"]
+    }))
+    (tmp_path / "identifiers.json").write_text('{"version":1,"values":[]}')
+    with EgressProxy(offline=True) as proxy, sync_playwright() as pw:
+        context = pw.chromium.launch_persistent_context(str(tmp_path / "edge-research"),
+            channel="msedge", args=proxy.launch_args + bf._CLOSED_SIDE_CHANNELS)
+        context.add_cookies([{"name": "library", "value": "synthetic", "url": url,
+                              "expires": time.time() + 3600}])
+        context.close()
+
+    seen = []
+    def publisher(route):
+        seen.append((route.request.method, route.request.url))
+        assert route.request.url == url
+        route.fulfill(content_type="text/html", body="<title>Paper</title><article>" +
+                      ("Signed-in paper" if "library=synthetic" in (route.request.header_value("cookie") or "")
+                       else "Sign in required") + "</article><script>"
+                      "fetch('/account', {method:'POST'}).catch(()=>{});"
+                      "fetch('https://elsewhere.example/x').catch(()=>{});</script>")
+
+    monkeypatch.setattr(Route, "continue_", publisher)
+    bf._reads.clear()
+    assert "edge-research" in {row["browser"] for row in tools.list_sessions_sync("attended")}
+    assert "edge-research" not in {row["browser"] for row in tools.list_sessions_sync("unattended")}
+    text, _ = tools.fetch_url_raw(url, browser="edge-research", session_kind="attended")
+    assert "Signed-in paper" in text and "dedicated Edge research profile" in text
+    assert seen == [("GET", url)]
+
+    def cross_site_check(route):
+        assert route.request.url == url
+        route.fulfill(content_type="text/html", body="<h1>Are you a robot?</h1>"
+                      "<iframe src='https://challenges.cloudflare.com/test-widget'></iframe>")
+
+    monkeypatch.setattr(Route, "continue_", cross_site_check)
+    notice, raw = tools.fetch_url_raw(url, browser="edge-research", session_kind="attended")
+    assert "Open the dedicated research profile manually" in notice and raw == ""
+
+
+def test_visible_verification_widget_with_neutral_tab_title():
+    from playwright.sync_api import sync_playwright
+    from siftfetch.egress_proxy import EgressProxy
+    with EgressProxy(offline=True) as proxy, sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", args=proxy.launch_args + bf._CLOSED_SIDE_CHANNELS)
+        try:
+            page = browser.new_page()
+            page.set_content("<title>Publisher</title><h1>Are you a robot?</h1>"
+                             "<div class='cf-turnstile'><input type='checkbox'></div>")
+            assert page.locator(bf._CHALLENGE_SELECTOR).count() == 1
+            page.locator(".cf-turnstile").evaluate("node => node.hidden = true")
+            assert page.locator(bf._CHALLENGE_SELECTOR).count() == 0
+        finally:
+            browser.close()
+
 PROBE = """<!doctype html><html><head><title>Probe</title>
 <link rel="preconnect" href="http://127.0.0.1:{sink}/preconnect">
 <link rel="dns-prefetch" href="http://127.0.0.1:{sink}/">

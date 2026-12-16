@@ -9,7 +9,7 @@ import secrets
 import subprocess
 import sys
 
-from siftfetch import web_images
+from siftfetch import collaboration, web_images
 from siftfetch.research_flow import ResearchFlow, SnapshotUnavailable, _evidence
 
 _key = secrets.token_bytes(32)
@@ -75,7 +75,7 @@ def page_images(url, operation="inventory", image_number=None, expected_inventor
     elif (type(image_number) is not int or not 1 <= image_number <= web_images._MAX_IMAGES
           or not isinstance(expected_inventory, str) or not re.fullmatch("[0-9a-f]{64}", expected_inventory)):
         raise ValueError("Supply a listed image number and inventory token")
-    with ResearchFlow() as flow:
+    with collaboration.fresh_page(), ResearchFlow() as flow:
         first = flow.fetch(url)
         if not first.handle:
             return {"status": "call_only"}

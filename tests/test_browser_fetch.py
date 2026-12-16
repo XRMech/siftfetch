@@ -34,6 +34,19 @@ def test_on_wall_only_when_walled(config):
     assert not bf.wanted("https://medium.com/x", walled=False)
 
 
+@pytest.mark.parametrize(("session", "url", "listed"), [
+    ("unattended", "https://publisher.example", True),
+    ("attended", "https://publisher.example", False),
+    ("attended", "http://publisher.example", True),
+])
+def test_research_profile_denied_before_browser_launch(config, monkeypatch, session, url, listed):
+    from siftfetch import tools
+    config(mode="on-wall")
+    monkeypatch.setattr(ep, "cookie_origin_allowed", lambda target: listed)
+    with pytest.raises(bf.BrowserFetchUnavailable, match="attended"):
+        tools.fetch_url_raw(url, browser="edge-research", session_kind=session)
+
+
 def test_listed_sites_match_on_dot_boundaries(config):
     config(mode="always-for-listed", sites=["medium.com"])
     assert bf.wanted("https://blog.medium.com/x", walled=False)
@@ -78,6 +91,9 @@ def _fake_playwright(monkeypatch, html_size, content="<html><body>ok</body></htm
         url = "http://127.0.0.1:47700/p"
 
         challenge_visible = True
+
+        def on(self, event, callback):
+            pass
 
         def goto(self, url, **kwargs):
             self.url = url

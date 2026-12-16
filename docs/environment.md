@@ -12,6 +12,7 @@ Set environment before starting the host process. Never put protected values in 
 | SIFTFETCH_ENABLED | unset | Exactly 0 disables; cannot override config false to true |
 | SIFTFETCH_HOME | ~/.siftfetch | Policy folder; update client deny rules if moved |
 | SIFTFETCH_DATA | platform data folder | Artifact/ledger/sightings root |
+| SIFTFETCH_RESEARCH_KEY | unset | A shared random 64-digit hexadecimal key enables [collaborative public research](edge-research.md#collaborative-public-research) for trusted processes using the same data folder. |
 | SIFTFETCH_DISABLED_SEARCH_ENGINES | unset | Comma-separated engine names to skip before pacing or making requests. For example, `duckduckgo,brave,mojeek,startpage` keeps Yahoo and any configured Brave Search API (`brave_api`). Explicit library requests for excluded engines are refused. |
 | SIFTFETCH_DOWNLOAD_DIR | config download_dir, then data folder | Override downloads only |
 | SIFTFETCH_CONTACT_ALIAS | config contact_alias/substitute.email | Nonempty environment alias wins; sanity checks still apply |

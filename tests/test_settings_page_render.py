@@ -68,6 +68,27 @@ def open_page(browser, server, width, scheme, scale):
     return page, errors
 
 
+def test_research_controls_are_scoped_to_the_waiting_tab(browser, server, evidence, monkeypatch):
+    from siftfetch import collaboration
+    monkeypatch.setenv("SIFTFETCH_RESEARCH_KEY", "cd" * 32)
+    site = "site:publisher.example"
+    ticket = collaboration.reserve_window(site)
+    collaboration.window(site, ticket, "waiting")
+    for width, scheme in ((320, "dark"), (1280, "light")):
+        page, errors = open_page(browser, server, width, scheme, 1)
+        page.get_by_role("button", name="Checks", exact=True).click()
+        focus = page.get_by_role("button", name="Show Edge tab")
+        expect(focus).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.screenshot(path=str(evidence / f"research-{width}.png"), full_page=True)
+        focus.focus()
+        page.keyboard.press("Enter")
+        expect(page.locator("#research-status")).to_have_text("Request queued for Edge.")
+        assert collaboration.window(site, ticket, "poll") == "focus"
+        assert not errors
+        page.context.close()
+
+
 def test_should_render_every_screen_at_each_width_and_theme(browser, server, evidence):
     for width, scheme, scale in VIEWS:
         page, errors = open_page(browser, server, width, scheme, scale)

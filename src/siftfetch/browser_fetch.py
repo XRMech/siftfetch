@@ -7,8 +7,8 @@ clicks, types or submits, so text on a page cannot drive it anywhere.
 
 - **Off by default.** The owner turns it on with ``browser_fetch`` in the
   egress config (``egress_policy.browser_fetch_settings``).
-- **No logins.** Every read uses a fresh, empty browser profile, so no
-  cookie or session of the owner's is present.
+- **Anonymous by default.** An explicit attended research read can use the
+  dedicated Edge profile for one owner-listed HTTPS origin.
 - **Every connection goes through a local egress proxy** (``egress_proxy``),
   the browser's only route out. It checks each host, resolves it itself
   (private, loopback and link-local refused) and connects only to the
@@ -48,8 +48,13 @@ _CHALLENGE_TITLES = ("just a moment", "attention required", "please wait", "chec
                      "one more step", "security check", "human verification", "are you a robot")
 # Challenge widgets that only a bot check puts on a page. Used only after a read was walled, so a
 # site's own login captcha is not mistaken for a wall on an ordinary read.
-_CHALLENGE_SELECTOR = ("#challenge-form, #challenge-stage, #challenge-running, #px-captcha, "
-                       "iframe[src*='captcha-delivery.com']")
+_CHALLENGE_SELECTOR = (
+    "iframe[src^='https://challenges.cloudflare.com/']:visible, "
+    "iframe[src*='captcha-delivery.com']:visible, iframe[src*='/recaptcha/api2/anchor']:visible, "
+    "iframe[src*='/recaptcha/enterprise/anchor']:visible, iframe[src*='hcaptcha.com/'][src*='checkbox']:visible, "
+    "#px-captcha iframe:visible, #px-captcha button:visible, #px-captcha [role=button]:visible, .cf-turnstile:visible, "
+    "#challenge-form input[type=checkbox]:visible, #challenge-form button:visible"
+)
 _CHALLENGE_WAIT_S = 20.0
 # How long a handed-off window waits for the owner to complete a bot check before it closes.
 HUMAN_WAIT_S = 1800.0
@@ -81,6 +86,10 @@ class HumanVerificationIncomplete(BrowserFetchUnavailable):
     """The human verification window was closed or timed out."""
 
 
+class AccessRestricted(BrowserFetchUnavailable):
+    """The site refused the read and offered no interactive check."""
+
+
 class VerificationPending(BrowserFetchUnavailable):
     """A visible window is open for the owner to complete this site's bot check; read again later.
 
@@ -102,6 +111,7 @@ class BrowserPage:
     status: int | None = None
     retry_after: str | None = None
     pdf: bytes | None = None
+    blocked_dependencies: tuple[str, ...] = ()
 
 
 def _edge_document(page, url):
@@ -197,6 +207,13 @@ def _verification_host(url):
     return (parsed.scheme == "https" and parsed.netloc in ("duckduckgo.com", "html.duckduckgo.com"))
 
 
+def _research_profile():
+    profile = egress_policy.policy_dir() / "edge-research"
+    if profile.resolve() == profile.absolute() and (profile / "Local State").is_file():
+        return profile
+    return None
+
+
 def read_page(url: str, window: str | None = None, *, human_search_query: str | None = None,
               edge_document: bool = False) -> BrowserPage:
     """Load ``url`` in a real browser and return its HTML once past any challenge.
@@ -233,7 +250,7 @@ def check_read(url: str) -> None:
 
 
 def browse(url: str, window: str | None = None, *, human_search_query: str | None = None,
-           edge_document: bool = False, handoff=None) -> BrowserPage:
+           edge_document: bool = False, handoff=None, research_session: str | None = None) -> BrowserPage:
     """``read_page``, plus the owner handoff ``wall_handoff`` drives.
 
     With ``handoff``, the window is visible, and a challenge that does not clear by itself
@@ -245,6 +262,21 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
     returns None. Runs on the calling thread throughout.
     """
     settings = egress_policy.browser_fetch_settings()
+    research = research_session is not None
+    origin = None
+    if research:
+        if edge_document or handoff is not None or human_search_query is not None:
+            raise ValueError("the research profile is only for an attended page read")
+        parts = urlsplit(url)
+        if (settings["browser"] != "msedge" or research_session != "attended"
+                or parts.scheme != "https" or not egress_policy.cookie_origin_allowed(url)):
+            raise BrowserFetchUnavailable(
+                "The Edge research profile needs an attended session and an HTTPS site in cookie_origins.")
+        origin = (parts.scheme, parts.hostname, parts.port or 443)
+        profile = _research_profile()
+        if profile is None:
+            raise BrowserFetchUnavailable("Set up the dedicated Edge research profile before reading with it.")
+        window = "visible"
     if edge_document and (settings["browser"] != "msedge" or human_search_query is not None):
         raise BrowserFetchUnavailable("document mode requires Edge")
     if handoff is not None and (edge_document or human_search_query is not None):
@@ -260,12 +292,15 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
         raise BrowserFetchUnavailable("playwright is not installed") from exc
 
     interactive = human_search_query is not None
+    visible_read = (not interactive and not edge_document and not research and handoff is None
+                    and (window or settings["window"]) == "visible")
     if interactive:
         from urllib.parse import urlencode
         expected = "https://html.duckduckgo.com/html/?" + urlencode({"q": human_search_query})
         if url != expected or window != "visible" or settings["browser"] != "msedge":
             raise BrowserFetchUnavailable("human verification requires a visible Edge search")
     waiting_for_human = False
+    blocked_dependencies = set()
 
     def gate(route) -> None:
         request = route.request
@@ -275,7 +310,21 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
         # While the owner works a handed-off bot check, its puzzle images and answers must reach
         # the provider. Each request is still value-checked below.
         owner_check = waiting_for_human and handoff is not None
-        challenge_image = owner_check or (interactive and request.resource_type == "image"
+        challenge_target = urlsplit(request.url)
+        cloudflare_check = (
+            (handoff is not None or research or visible_read) and challenge_target.scheme == "https"
+            and challenge_target.path.startswith("/cdn-cgi/challenge-platform/")
+            and (challenge_target.netloc == "challenges.cloudflare.com"
+                 or challenge_target.netloc == urlsplit(url).netloc)
+        )
+        if research:
+            target = urlsplit(request.url)
+            if ((target.scheme, target.hostname, target.port or 443) != origin
+                    or not egress_policy.cookie_origin_allowed(request.url)):
+                blocked_dependencies.add("outside the approved sign-in origin")
+                route.abort("blockedbyclient")
+                return
+        challenge_image = owner_check or cloudflare_check or (interactive and request.resource_type == "image"
                                           and _verification_host(request.url)
                                           and urlsplit(request.url).path.startswith("/assets/anomaly/"))
         if request.resource_type in _SKIPPED_RESOURCES and not challenge_image:
@@ -291,7 +340,13 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                         and urlsplit(request.url).path == "/anomaly.js"
                         and _verification_host(request.frame.url)
                         and request.header_value("sec-fetch-user") == "?1")
-        if request.method.upper() not in _READ_METHODS and not human_submit and not owner_check:
+        if visible_read and waiting_for_human and request.method.upper() == "POST":
+            human_submit = (request.is_navigation_request() and challenge_target.scheme == "https"
+                            and challenge_target.netloc == urlsplit(url).netloc
+                            and request.header_value("sec-fetch-user") == "?1")
+        if (request.method.upper() not in _READ_METHODS and not human_submit and not owner_check
+                and not (cloudflare_check and request.method.upper() == "POST")):
+            blocked_dependencies.add("outside read-only request methods")
             route.abort("blockedbyclient")
             return
         headers = [(f"header:{k}", v) for k, v in request.headers.items()]
@@ -303,6 +358,7 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
         if checked.action == "allow":
             route.continue_()
         else:
+            blocked_dependencies.add("refused by outbound policy")
             route.abort("blockedbyclient")
 
     def gate_socket(ws) -> None:
@@ -312,21 +368,38 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
         return
 
     try:
-        with egress_proxy.EgressProxy() as proxy, sync_playwright() as pw:
-            browser = pw.chromium.launch(
-                channel=settings["browser"],
-                headless=False,
-                args=_window_args(window if window in egress_policy.BROWSER_WINDOWS
-                                  else settings["window"])
-                + _CLOSED_SIDE_CHANNELS + proxy.launch_args,
-            )
+        proxy_context = egress_proxy.EgressProxy(offline=True, origin=origin) if research else egress_proxy.EgressProxy()
+        with proxy_context as proxy, sync_playwright() as pw:
+            args = _window_args(window if window in egress_policy.BROWSER_WINDOWS else settings["window"])
+            options = dict(channel=settings["browser"], headless=False,
+                           args=args + _CLOSED_SIDE_CHANNELS + proxy.launch_args)
+            if research:
+                context = pw.chromium.launch_persistent_context(
+                    str(profile), service_workers="block",
+                    accept_downloads=False, **options)
+                browser = context
+            else:
+                browser = pw.chromium.launch(**options)
             try:
-                # Fresh profile: no logins. Service workers are blocked because
-                # their requests bypass route().
-                context = browser.new_context(service_workers="block")
+                if not research:
+                    context = browser.new_context(service_workers="block")
                 context.route("**/*", gate)
                 context.route_web_socket(re.compile(".*"), gate_socket)
                 page = context.new_page()
+                main_status = None
+
+                def track_status(response):
+                    nonlocal main_status
+                    if response.request.is_navigation_request() and response.frame == page.main_frame:
+                        main_status = response.status
+
+                if not edge_document and not interactive:
+                    page.on("response", track_status)
+                if research:
+                    for old_page in context.pages:
+                        if old_page != page:
+                            old_page.close()
+                    proxy.enable_research_origin()
                 document = _edge_document(page, url) if edge_document else {}
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
@@ -339,12 +412,52 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                         raise BrowserFetchUnavailable("unverified document")
                     if document.get("pdf") or document["status"] != 200:
                         return BrowserPage(url, "", "", False, **document)
-                _wait_out_challenge(page, PlaywrightError)
-                if handoff is not None and _walled(page, PlaywrightError):
-                    waiting_for_human = True
-                    handoff.waiting()
-                    _wait_for_owner(page, PlaywrightError)
-                    waiting_for_human = False
+
+                def settle_handoff():
+                    nonlocal waiting_for_human
+                    if main_status == 401:
+                        raise AccessRestricted("HTTP 401. Sign-in required. Ask for an attended read.")
+                    if not page.locator(_CHALLENGE_SELECTOR).count():
+                        _wait_out_challenge(page, PlaywrightError, watch_widget=True)
+                    # In a proactive read a publisher can embed a captcha on an ordinary
+                    # comment form. Only hand over a widget that gates the page itself.
+                    has_verification = page.locator(_CHALLENGE_SELECTOR).count() and (
+                        handoff is not None or main_status in (403, 429, 503)
+                        or page.title().lower().startswith(_CHALLENGE_TITLES)
+                        or page.get_by_role("heading", name=re.compile(
+                            r"are you a robot|verify you are human|human verification|security check",
+                            re.I)).count()
+                    )
+                    if has_verification:
+                        if research and page.locator(
+                                "iframe[src*='captcha'], [src*='challenges.cloudflare.com'], "
+                                "#px-captcha iframe[src], .cf-turnstile iframe[src]"
+                        ).evaluate_all("nodes => nodes.some(node => node.src && new URL(node.src).origin !== location.origin)"):
+                            raise AccessRestricted(
+                                "This check needs another origin. Open the dedicated research profile manually, "
+                                "complete verification, close the window and retry the page.")
+                        waiting_for_human = True
+                        try:
+                            if handoff is not None:
+                                handoff.waiting()
+                                _wait_for_owner(page, PlaywrightError, handoff)
+                            else:
+                                _wait_for_owner(page, PlaywrightError)
+                        except PlaywrightError as exc:
+                            raise HumanVerificationIncomplete("human verification interrupted") from exc
+                        finally:
+                            waiting_for_human = False
+                    elif main_status == 429:
+                        raise AccessRestricted("HTTP 429. Site rate limit reached. Wait before retrying.")
+                    elif main_status in (403, 503):
+                        raise AccessRestricted("The site refused access without a verification control. Continue with another source.")
+                    if page.title().lower().startswith(_CHALLENGE_TITLES):
+                        raise AccessRestricted("The site offered no further verification. Continue with another source.")
+
+                if handoff is None and not research and not visible_read:
+                    _wait_out_challenge(page, PlaywrightError)
+                else:
+                    settle_handoff()
                 if interactive:
                     challenge = page.locator('[data-testid="anomaly-modal"], #challenge-form')
                     if challenge.count():
@@ -370,26 +483,45 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                         raise BrowserFetchUnavailable("search result query was not verified")
                 if edge_document and (document.get("error") or page.url != url):
                     raise BrowserFetchUnavailable("unexpected document navigation")
+                if research and egress_policy._origin_of(page.url) != egress_policy._origin_of(url):
+                    raise BrowserFetchUnavailable("The research page left the selected origin.")
                 result = _capture(page, document, PlaywrightError)
+                if blocked_dependencies:
+                    from dataclasses import replace
+                    result = replace(result, blocked_dependencies=tuple(sorted(blocked_dependencies)))
                 if handoff is None:
+                    if not research and not edge_document and not interactive and not visible_read:
+                        if main_status in (403, 429, 503) or (
+                                "challenges.cloudflare.com" in result.html and re.search(
+                                    r"verify you are human|are you a robot", result.html, re.I)):
+                            if page.locator(_CHALLENGE_SELECTOR).count():
+                                return BrowserPage(result.url, "", result.title, True)
+                        if main_status in (403, 429, 503):
+                            raise AccessRestricted("The site refused access. Continue with another source.")
                     return result
                 handoff.deliver(result)
-                _serve(page, handoff, PlaywrightError)
+                _serve(page, handoff, PlaywrightError, settle_handoff)
                 return result
             finally:
                 browser.close()
     except PlaywrightError as exc:
+        if research:
+            raise BrowserFetchUnavailable(
+                "Edge could not read the research page. Close other windows using the research profile and try again."
+            ) from None
         if waiting_for_human:
             raise HumanVerificationIncomplete("human verification interrupted") from exc
         raise BrowserFetchUnavailable(f"browser read failed: {exc}") from exc
 
 
-def _wait_out_challenge(page, playwright_error) -> None:
+def _wait_out_challenge(page, playwright_error, *, watch_widget=False) -> None:
     """Give a challenge that clears by itself in a real browser its time, then let the page settle."""
     deadline = time.monotonic() + _CHALLENGE_WAIT_S
     while (page.title().lower().startswith(_CHALLENGE_TITLES)
            and time.monotonic() < deadline):
-        page.wait_for_timeout(1_000)
+        if watch_widget and page.locator(_CHALLENGE_SELECTOR).count():
+            return
+        page.wait_for_timeout(250)
     try:
         page.wait_for_load_state("networkidle", timeout=_SETTLE_MS)
     except playwright_error:
@@ -397,29 +529,37 @@ def _wait_out_challenge(page, playwright_error) -> None:
 
 
 def _walled(page, playwright_error) -> bool:
-    """Whether the page still shows a bot check (its title or a challenge widget)."""
+    """Whether the visible verification control is still present."""
     if page.is_closed():
         raise HumanVerificationIncomplete("the verification window was closed")
     try:
-        return (page.title().lower().startswith(_CHALLENGE_TITLES)
-                or page.locator(_CHALLENGE_SELECTOR).count() > 0)
+        return page.locator(_CHALLENGE_SELECTOR).count() > 0
     except playwright_error:
         if page.is_closed():
             raise HumanVerificationIncomplete("the verification window was closed") from None
         return True  # mid-navigation: the check is still going on
 
 
-def _wait_for_owner(page, playwright_error) -> None:
+def _wait_for_owner(page, playwright_error, handoff=None) -> None:
     """Hold the window open until the owner clears the check, the window closes or time runs out."""
     deadline = time.monotonic() + HUMAN_WAIT_S
-    while _walled(page, playwright_error):
-        if time.monotonic() >= deadline:
-            raise HumanVerificationIncomplete("human verification timed out")
-        page.wait_for_timeout(1_000)
-    try:
-        page.wait_for_load_state("networkidle", timeout=_SETTLE_MS)
-    except playwright_error:
-        pass
+    while time.monotonic() < deadline:
+        if getattr(handoff, "ticket", None):
+            from siftfetch import collaboration
+            command = collaboration.window(handoff.site, handoff.ticket, "poll")
+            if command == "skip":
+                raise HumanVerificationIncomplete("The owner skipped this source.")
+            if command == "focus":
+                page.bring_to_front()
+        if not _walled(page, playwright_error):
+            try:
+                page.wait_for_load_state("networkidle", timeout=_SETTLE_MS)
+            except playwright_error:
+                pass
+            if not _walled(page, playwright_error):
+                return
+        page.wait_for_timeout(500)
+    raise HumanVerificationIncomplete("human verification timed out")
 
 
 def _capture(page, document: dict, playwright_error) -> BrowserPage:
@@ -440,6 +580,9 @@ def _capture(page, document: dict, playwright_error) -> BrowserPage:
     # Again in bytes: the page's scripts can grow it in between.
     if len(html.encode("utf-8")) > _MAX_HTML_CHARS:
         raise too_big
+    from siftfetch.fetcher import _access_restricted
+    if _access_restricted(html):
+        raise AccessRestricted("The site temporarily restricted access. Continue with another source.")
     return BrowserPage(
         url=page.url,
         html=html,
@@ -454,7 +597,7 @@ def _capture(page, document: dict, playwright_error) -> BrowserPage:
 SESSION_IDLE_S = 600.0
 
 
-def _serve(page, handoff, playwright_error) -> None:
+def _serve(page, handoff, playwright_error, settle_handoff) -> None:
     """Read each further URL the handoff passes, in the cleared window, until it has none.
 
     A failure on one URL goes to that URL's caller; a closed window ends the session.
@@ -462,8 +605,10 @@ def _serve(page, handoff, playwright_error) -> None:
     while (url := handoff.next_job(SESSION_IDLE_S)) is not None:
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
-            _wait_out_challenge(page, playwright_error)
+            settle_handoff()
             handoff.deliver(_capture(page, {}, playwright_error))
+        except (AccessRestricted, HumanVerificationIncomplete):
+            raise
         except BrowserFetchUnavailable as exc:
             handoff.deliver(exc)
         except playwright_error as exc:

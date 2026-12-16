@@ -12,6 +12,7 @@ import threading
 import time
 
 from siftfetch import egress_policy, injection_scan, tools
+from siftfetch.fetcher import eligible_public_html as _eligible
 
 
 # Initial ceilings for this opt-in API. One capture per flow. The global
@@ -102,23 +103,6 @@ def _expire():
             else:
                 _captures.popitem(last=False)
         _worker = None
-
-
-def _eligible(resp):
-    url = resp.url
-    directives = {part.partition("=")[0].strip().lower()
-                  for part in resp.headers.get("cache-control", "").split(",")}
-    vary = {part.strip().lower() for part in resp.headers.get("vary", "").split(",")}
-    return (resp.extensions.get("siftfetch_public_direct") is True
-            and resp.status_code == 200 and url.scheme == "https"
-            and not (url.userinfo or url.query or url.fragment)
-            and "public" in directives and directives.isdisjoint({"no-store", "private", "no-cache"})
-            and vary.isdisjoint({"*", "authorization", "cookie"})
-            and "www-authenticate" not in resp.headers
-            and "set-cookie" not in resp.headers and "content-range" not in resp.headers
-            and not any(key in resp.request.headers for key in ("authorization", "cookie"))
-            and resp.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/html"
-            and not egress_policy.destination_allowed(str(url)))
 
 
 class SnapshotUnavailable(KeyError):
@@ -212,7 +196,7 @@ class ResearchFlow:
                 nonlocal source, stamp
                 if _eligible(resp):
                     source = str(resp.url)
-                    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    stamp = resp.extensions.get("research_capture") or datetime.now(timezone.utc).isoformat(timespec="seconds")
 
             text, raw = tools._fetch_url_raw(url, "none", 30000, 0, "content", None,
                                              extract, False, "unattended", observe)

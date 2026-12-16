@@ -326,11 +326,25 @@ def _reveal(session, body):
     return session.reveal(body['id'])
 
 
+def _research(session, query):
+    from siftfetch import collaboration
+    return collaboration.dashboard() if not query else None
+
+
+def _verification(session, body):
+    from siftfetch import collaboration
+    if set(body) != {"id", "action"} or body["action"] not in ("focus", "skip"):
+        return None
+    return {"accepted": collaboration.control(body["id"], body["action"])}
+
+
 def _empty(session, body):
     return {} if body == {} else None
 
 
 _ROUTES = {
+    '/api/research': ('GET', _research),
+    '/api/verification': ('POST', _verification),
     '/api/state': ('GET', _state),
     '/api/remove': ('GET', _remove),
     '/api/plan': ('POST', _plan),

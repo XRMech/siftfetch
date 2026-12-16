@@ -324,6 +324,16 @@ def test_long_article_naming_a_wall_vendor_is_not_a_wall():
     assert not fetcher.bot_wall(200, "<p>" + "An essay about captcha and DataDome. " * 2000)
 
 
+@pytest.mark.parametrize(("html", "restricted"), [
+    ("<div>Access is temporarily restricted</div><p>We detected unusual activity from your device or network.</p>", True),
+    ("<h1>Access denied</h1>You don't have permission to access this resource.", True),
+    ("<title>Technical report</title><article>Our survey lists the terms access denied and unusual activity.</article>", False),
+    ("<h1>Access is temporarily restricted</h1>Unusual activity<div class=cf-turnstile></div>", False),
+])
+def test_distinguishes_site_denial_from_article_or_verification_form(html, restricted):
+    assert fetcher._access_restricted(html) is restricted
+
+
 def test_response_cookie_never_replayed_on_next_hop(server):
     # httpx's client jar would send a hop's Set-Cookie on the next hop.
     _Handler.set_cookie = "trap=1; Path=/"

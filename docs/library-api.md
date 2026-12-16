@@ -87,3 +87,5 @@ the provider's challenge endpoint get special handling. Outbound checks still ap
 The call verifies the query and returns the scanned search-page envelope. Closing Edge
 or timing out during verification raises `HumanVerificationIncomplete`. Searches share
 no profile. Ordinary page reads are unchanged.
+
+For signed-in reads, see [Edge research](edge-research.md).

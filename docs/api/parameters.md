@@ -10,10 +10,10 @@ Defaults preserve anonymous, unattended fetching. Every redirect is checked befo
 | Parameter | Default | Meaning |
 |---|---|---|
 | url | required | HTTP(S) destination |
-| browser | none | edge/chrome loads cookies only for approved origins |
+| browser | none | edge/chrome loads cookies for approved origins. [edge-research](../edge-research.md) opens a dedicated signed-in profile for an attended page read |
 | max_chars | 30000 fetch; 0 save | Output cap; 0 removes presentation cap |
 | offset | 0 | Resume character offset |
-| mode | content | outline produces a heading map |
+| mode | content | outline produces a heading map. For fetch_url, sources lists candidate official APIs and documents locally without reading the page. See [research](../edge-research.md). |
 | section | None | Exact/unique partial heading; takes precedence over offset |
 | extract | auto | Layout-aware; readability/full/raw select broader content |
 | show_browser | false | Visible read; browser mode must be enabled |

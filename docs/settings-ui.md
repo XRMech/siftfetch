@@ -5,7 +5,9 @@ last-updated: 2026-11-24
 ---
 
 # Settings window
-The settings window does what it describes: it raises and lowers protections, sets SiftFetch up in an app, replaces SiftFetch's entry, and removes SiftFetch. A raise is written after the page's review. A weakening, removal or replaced entry is written only after an operating-system confirmation window, raised by the window's own process, returns Yes; the page cannot show, answer, word or skip it. It runs on this computer only, and agents are denied every way to start it.
+This local owner window reviews protection changes and manages app setup. Lowering protections, replacing an entry or removing SiftFetch also requires a separate native confirmation. The page cannot answer or bypass it. Agents cannot launch settings through guarded commands.
+
+Use **Checks → Research activity** to [review public reads and manage verification](edge-research.md#collaborative-public-research).
 
 ## How to open it
 Three ways need no terminal: the "SiftFetch Settings" shortcut first; in a checkout, double-click `SiftFetch Settings.cmd` (Windows) or `SiftFetch Settings.command` (macOS, Linux), which use the checkout's `.venv` or a Python on PATH that has SiftFetch and say what to install when none does; after a pip install, the `siftfetch-settings` program in the environment's `Scripts` (Windows) or `bin` folder. Installing the package is the only terminal step, and on a machine without the shortcut Overview offers Add the shortcut first. The repository records the `.command` file's executable bit, which a Windows checkout cannot set; a copy that lost it needs `chmod +x` once.

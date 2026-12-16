@@ -98,13 +98,36 @@ _WALL_MARKERS = re.compile(
 _WALL_BODY_MAX = 30_000
 
 
+def _access_restricted(body: str) -> bool:
+    """Recognize a restriction page even when its HTTP status is 200."""
+    if not re.search(r"access is temporarily restricted|access denied|request blocked|403 forbidden", body, re.I):
+        return False
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(body, "lxml")
+    text = soup.get_text(" ", strip=True).casefold()
+    if soup.select_one(".cf-turnstile, #px-captcha iframe, #px-captcha button, "
+                       "[src*='challenges.cloudflare.com'], form input[type=checkbox]"):
+        return False
+    headings = {tag.get_text(" ", strip=True).casefold() for tag in soup.select("title, h1, h2, [role=heading]")}
+    if headings & {"access denied", "request blocked", "403 forbidden"} and len(text) < 2000:
+        return bool(re.search(r"(access denied|request blocked|403 forbidden)\s*$|"
+                              r"permission to access|request (?:has been|was) blocked|reference #", text))
+    heading = "access is temporarily restricted"
+    return ("unusual activity" in text and (heading in headings
+            or (len(text) < 2000 and heading in text
+                and "we detected unusual activity from your device or network" in text)))
+
+
 def bot_wall(status: int, body: str) -> bool:
     """True when a response looks like an anti-bot block, not the page."""
     if status in _WALL_STATUSES:
         return True
     if status == 202 and len(body) < _WALL_BODY_MAX:
         return True  # an empty "accepted, run this script" holding page
-    return len(body) < _WALL_BODY_MAX and bool(_WALL_MARKERS.search(body))
+    if len(body) >= _WALL_BODY_MAX:
+        return False
+    return bool(_WALL_MARKERS.search(body) or (
+        "challenges.cloudflare.com" in body and re.search(r"verify you are human|are you a robot", body, re.I)))
 
 _MAX_REDIRECTS = 5
 # Budgets checked while the body streams, before anything parses it.
@@ -114,6 +137,23 @@ _TOTAL_SECONDS = 60.0  # all hops and the body together
 
 class FetchBudgetExceeded(Exception):
     """The response passed the size or time budget; reading stopped there."""
+
+
+def eligible_public_html(resp):
+    url = resp.url
+    directives = {part.partition("=")[0].strip().lower()
+                  for part in resp.headers.get("cache-control", "").split(",")}
+    vary = {part.strip().lower() for part in resp.headers.get("vary", "").split(",")}
+    return (resp.extensions.get("siftfetch_public_direct") is True
+            and resp.status_code == 200 and url.scheme == "https"
+            and not (url.userinfo or url.query or url.fragment)
+            and "public" in directives and directives.isdisjoint({"no-store", "private", "no-cache"})
+            and vary.isdisjoint({"*", "authorization", "cookie"})
+            and "www-authenticate" not in resp.headers
+            and "set-cookie" not in resp.headers and "content-range" not in resp.headers
+            and not any(key in resp.request.headers for key in ("authorization", "cookie"))
+            and resp.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/html"
+            and not egress_policy.destination_allowed(str(url)))
 
 
 def _public_read_origin(response):
@@ -624,19 +664,28 @@ def list_available_sessions(session_kind: str = "unattended") -> list[dict]:
     Never opens a cookie store: reading one decrypts every session in it,
     and the stores are read only for a fetch to an owner-listed origin.
     """
+    research = []
+    try:
+        origins = sorted(egress_policy._load_policy().cookie_origins)
+        if session_kind == "attended" and origins:
+            from siftfetch import browser_fetch
+            settings = egress_policy.browser_fetch_settings()
+            https_origins = [url for url in origins if url.startswith("https://")]
+            if (https_origins and settings["mode"] != "off" and settings["browser"] == "msedge"
+                    and browser_fetch._research_profile()):
+                research.append({"browser": "edge-research", "status": "configured for attended page reads",
+                                 "origins": https_origins})
+    except Exception:
+        return [{"browser": "none", "status": "policy unavailable"}]
     try:
         import browser_cookie3  # noqa: F401
     except ImportError:
-        return [{"browser": "none", "status": "browser_cookie3 not installed"}]
-    try:
-        origins = sorted(egress_policy._load_policy().cookie_origins)
-    except Exception:
-        return [{"browser": "none", "status": "policy unavailable"}]
+        return research or [{"browser": "none", "status": "browser_cookie3 not installed"}]
     if not origins:
         status = "no login origins listed by the owner"
     elif not egress_policy.login_cookies_allowed(session_kind):
         status = "logins are off for unattended sessions"
     else:
         return [{"browser": name, "status": "usable for the listed origins", "origins": origins}
-                for name in ("chrome", "edge")]
+                for name in ("chrome", "edge")] + research
     return [{"browser": name, "status": status} for name in ("chrome", "edge")]

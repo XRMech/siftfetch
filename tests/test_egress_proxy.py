@@ -78,6 +78,14 @@ def test_plain_http_to_listed_endpoint_is_forwarded(lab):
     assert _Sink.seen == ["/page"]
 
 
+def test_research_proxy_refuses_an_otherwise_allowed_origin(lab):
+    _, listed, _ = lab
+    with egress_proxy.EgressProxy(offline=True, origin=("https", "publisher.example", 443)) as proxy:
+        proxy.enable_research_origin()
+        out = _send(proxy.port, f"CONNECT 127.0.0.1:{listed} HTTP/1.1\r\n\r\n".encode())
+        assert out.startswith(b"HTTP/1.1 403") and not proxy.connected
+
+
 def test_plain_http_with_protected_value_is_refused(lab):
     proxy, listed, _ = lab
     out = _send(proxy.port, f"GET http://127.0.0.1:{listed}/x?email={EMAIL} HTTP/1.1\r\n"

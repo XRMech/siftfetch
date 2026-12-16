@@ -90,9 +90,13 @@ async def fetch_url(
         url: The URL to fetch.
         browser: "none" (default) or "edge"/"chrome"; the owner's browser
             cookies attach only for origins the owner listed for logins.
+            "edge-research" uses a dedicated signed-in Edge profile for an
+            attended read of one listed HTTPS origin.
         max_chars: Truncation limit. 0 for no limit. Default 30000.
         offset: Character offset to resume from, for paging large documents.
-        mode: "content" (default) or "outline".
+        mode: "content" (default), "outline", or "sources" for local discovery of
+            official API and document links from a DOI, PubMed, arXiv or repository URL.
+            Prefer those sources when available. Choose one link to fetch separately.
         section: Return only this section, matched on its heading title.
         extract: "auto" (default), "readability", "full", or "raw". If a page
             comes back thin, or a doc site's notes are missing, retry "raw".
@@ -130,7 +134,8 @@ async def navigate_page(url: str, mode: NavigationMode, selections: list[int] | 
 
     Omit selections to inspect the inventory. Select by 1-based ordinal. To
     follow a next link, supply its exact previously reviewed destination.
-    Each invocation starts a new capture and closes it before returning.
+    Each invocation closes its private flow before returning. Research
+    groups can reuse eligible public HTML for up to 60 seconds.
     """
     return await _network_result(lambda: navigate_once(url, mode, selections, expected_next_url),
                                  "Navigate", url)
@@ -146,7 +151,8 @@ async def fetch_page_views(url: str, views: list[_PageView] | None = None,
     standard 30,000-character presentation limit, with labels and provenance.
     Call-only pages yield the available first read or its size. Each call
     ends the flow; captures cannot be passed to another tool call.
-    One call is one paced page request, however many views it returns.
+    One call uses at most one initial page read. A research group can
+    reuse eligible public HTML without spending another request.
     """
     selected = ["auto"] if views is None else views
     allowed = get_args(_PageView)

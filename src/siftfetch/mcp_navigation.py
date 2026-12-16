@@ -3,7 +3,7 @@ import asyncio
 from itertools import islice
 from typing import Literal
 
-from siftfetch import pagination, panels
+from siftfetch import collaboration, pagination, panels
 from siftfetch.live_navigation import LiveNavigation
 from siftfetch.research_flow import ResearchFlow, SnapshotUnavailable
 
@@ -48,7 +48,7 @@ def navigate_once(url: str, mode: NavigationMode, selections: list[int] | None =
     if mode == "panels" and len(set(choices)) != len(choices):
         raise ValueError("Select each panel at most once")
 
-    with ResearchFlow() as flow:
+    with collaboration.fresh_page(mode == "next" and bool(choices)), ResearchFlow() as flow:
         first = flow.fetch(url)
         if first.handle is None:
             return {"status": "call_only", **_entry(first)}

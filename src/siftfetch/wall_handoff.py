@@ -23,7 +23,7 @@ import queue
 import threading
 import time
 
-from siftfetch import browser_fetch, egress_policy, pacing
+from siftfetch import browser_fetch, collaboration, egress_policy, pacing
 from siftfetch.browser_fetch import BrowserFetchUnavailable, BrowserPage, VerificationPending
 
 # Windows open for the owner at once in one process: each is a whole browser, and more than a
@@ -68,25 +68,35 @@ class _Handoff:
 
     def __init__(self, url: str):
         self.url = url
+        self.site = pacing.site_key(url)
+        self.ticket = None
         self.state = "starting"
         self.answered = threading.Event()
         self.outcome: BrowserPage | Exception | None = None
-        self.cleared: BrowserPage | None = None
+        self.cleared: BrowserPage | Exception | None = None
         self.jobs: queue.Queue[_Job] = queue.Queue(maxsize=MAX_QUEUED)
         self.current: _Job | None = None
         self.closed_at = 0.0
         self.declined = False
+        self.restriction: browser_fetch.AccessRestricted | None = None
 
     # --- called on the window's thread (browser_fetch.browse) ---------------------
 
     def waiting(self) -> None:
         with _lock:
             self.state = "waiting"
-            self.outcome = VerificationPending(PENDING_MESSAGE)
+            collaboration.window(self.site, self.ticket, "waiting")
+            pending = VerificationPending(PENDING_MESSAGE)
+            if self.current is not None:
+                self.url = self.current.url
+                self.current.finish(pending)
+                self.current = None
+            self.outcome = pending
             self.answered.set()
 
     def deliver(self, result) -> None:
         with _lock:
+            collaboration.window(self.site, self.ticket, "ready")
             job, self.current = self.current, None
             if job is None:
                 self.state = "ready"
@@ -124,6 +134,11 @@ class _Handoff:
     def finish(self, error: Exception | None) -> None:
         """The window's thread ended; answer everyone still waiting on it."""
         with _lock:
+            status = ("restricted" if isinstance(error, browser_fetch.AccessRestricted) else
+                      "declined" if isinstance(error, browser_fetch.HumanVerificationIncomplete) else "closed")
+            collaboration.window(self.site, self.ticket, status)
+            if isinstance(error, browser_fetch.AccessRestricted):
+                self.restriction = error
             if self.state != "closed":
                 self._close(declined=isinstance(error, browser_fetch.HumanVerificationIncomplete))
             if not self.answered.is_set():
@@ -134,7 +149,7 @@ class _Handoff:
             while not self.jobs.empty():
                 stranded.append(self.jobs.get_nowait())
         for job in stranded:
-            job.finish(BrowserFetchUnavailable("the site's browser window closed; read it again"))
+            job.finish(self.restriction or BrowserFetchUnavailable("the site's browser window closed; read it again"))
 
 
 def _drive(handoff: _Handoff, url: str) -> None:
@@ -158,7 +173,8 @@ def _drive(handoff: _Handoff, url: str) -> None:
 
 def _forget_stale(now: float) -> None:
     for site, handoff in list(_handoffs.items()):
-        if handoff.state == "closed" and (not handoff.declined or now - handoff.closed_at >= DECLINED_COOLDOWN_S):
+        if handoff.state == "closed" and ((not handoff.declined and not handoff.restriction)
+                                         or now - handoff.closed_at >= DECLINED_COOLDOWN_S):
             del _handoffs[site]
 
 
@@ -166,6 +182,20 @@ def _result(outcome) -> BrowserPage:
     if isinstance(outcome, BrowserPage):
         return outcome
     raise outcome
+
+
+def ready_sites():
+    """Only this process holds the actual cleared page."""
+    with _lock:
+        return [site[5:] for site, handoff in _handoffs.items()
+                if handoff.ticket and handoff.state == "ready" and isinstance(handoff.cleared, BrowserPage)]
+
+
+def has_window(url):
+    site = pacing.site_key(url)
+    with _lock:
+        _forget_stale(time.monotonic())
+        return site in _handoffs and bool(_handoffs[site].ticket)
 
 
 def read_walled(url: str) -> BrowserPage:
@@ -184,13 +214,27 @@ def read_walled(url: str) -> BrowserPage:
         _forget_stale(time.monotonic())
         handoff = _handoffs.get(site)
         if handoff is not None and handoff.state == "closed":
+            if handoff.restriction:
+                raise handoff.restriction
             raise VerificationPending(DECLINED_MESSAGE, declined=True)
         start = handoff is None
         if start:
             if sum(h.state != "closed" for h in _handoffs.values()) >= MAX_OPEN:
+                if collaboration.enabled():
+                    raise BrowserFetchUnavailable("All verification windows are busy.")
                 handoff = None
             else:
+                try:
+                    ticket = collaboration.reserve_window(site)
+                except OSError:
+                    raise BrowserFetchUnavailable("Could not coordinate a verification window.") from None
+                if ticket in ("declined", "restricted"):
+                    raise VerificationPending(DECLINED_MESSAGE, declined=True)
+                if ticket in ("waiting", "opening", "ready"):
+                    raise VerificationPending("Another research process owns this site's window. "
+                                              "Resume in the original agent session.")
                 handoff = _handoffs[site] = _Handoff(url)
+                handoff.ticket = ticket
     if handoff is None:
         return browser_fetch.read_page(url)
     if start:
@@ -212,10 +256,14 @@ def _read_on_open_window(handoff: _Handoff, url: str) -> BrowserPage:
         state = handoff.state
         if state == "ready" and handoff.cleared is not None and url == handoff.url:
             page, handoff.cleared = handoff.cleared, None
-            return page
-    if state in ("starting", "waiting"):
+            return _result(page)
+    if state == "starting":
+        raise BrowserFetchUnavailable("the browser is still loading")
+    if state == "waiting":
         raise VerificationPending(PENDING_MESSAGE)
     if state == "closed":
+        if handoff.restriction:
+            raise handoff.restriction
         if handoff.declined:
             raise VerificationPending(DECLINED_MESSAGE, declined=True)
         raise BrowserFetchUnavailable("the site's browser window closed; read it again")

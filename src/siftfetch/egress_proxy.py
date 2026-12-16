@@ -137,6 +137,10 @@ class _Handler(socketserver.BaseRequestHandler):
                 upstream.close()
 
     def _connect(self, url: str, port: int) -> socket.socket:
+        if self.server.origin is not None:
+            parts = urlsplit(url)
+            if (parts.scheme, parts.hostname, port) != self.server.origin:
+                raise _Refused("outside the selected research origin")
         try:
             address = fetcher._checked_address(url, tool="browser-fetch")
         except Exception as exc:  # a denial, or a name that won't resolve
@@ -149,9 +153,10 @@ class _Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, *, offline: bool = False) -> None:
+    def __init__(self, *, offline: bool = False, origin=None) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.offline = offline
+        self.origin = origin
         # Host names only, for tests and diagnostics; never URLs or values.
         self.refused: list[str] = []
         self.connected: list[str] = []
@@ -160,11 +165,12 @@ class _Server(socketserver.ThreadingTCPServer):
 class EgressProxy:
     """``with EgressProxy() as proxy:`` then launch with ``proxy.launch_args``."""
 
-    def __init__(self, *, offline: bool = False) -> None:
+    def __init__(self, *, offline: bool = False, origin=None) -> None:
         self._offline = offline
+        self._origin = origin
 
     def __enter__(self) -> "EgressProxy":
-        self._server = _Server(offline=self._offline)
+        self._server = _Server(offline=self._offline, origin=self._origin)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self
@@ -172,6 +178,12 @@ class EgressProxy:
     @property
     def port(self) -> int:
         return self._server.server_address[1]
+
+    def enable_research_origin(self) -> None:
+        """Enable the single-origin proxy once the persistent context has its request gate."""
+        if self._origin is None:
+            raise RuntimeError("no research origin configured")
+        self._server.offline = False
 
     @property
     def launch_args(self) -> list[str]:

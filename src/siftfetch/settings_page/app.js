@@ -20,6 +20,25 @@
     navOverview: 'Overview',
     navProtections: 'Protections',
     navChecks: 'Checks',
+    researchTitle: 'Research activity',
+    settingsChecks: 'Protection checks',
+    researchOff: 'Sharing is off. Start settings and your agents with the same SIFTFETCH_RESEARCH_KEY to coordinate public reads.',
+    researchEmpty: 'No recent public reads in this group.',
+    researchBusy: 'Reading research activity…',
+    researchError: 'Research activity is unavailable. Check your data folder and refresh.',
+    researchIntro: 'Latest activity by site and process. Finish verification in Edge, then ask the original agent to resume.',
+    researchFocus: 'Show Edge tab',
+    researchSkip: 'Skip this site for 15 minutes',
+    researchRefresh: 'Refresh activity',
+    researchAccepted: 'Request queued for Edge.',
+    researchWaiting: 'Verification needed in Edge',
+    researchStale: 'The check changed. Refresh activity.',
+    researchStates: {
+      reading: 'Reading', read: 'Read complete', failed: 'Read failed', reused: 'Reused public copy',
+      login: 'Sign-in required', limited: 'Wait until', opening: 'Opening Edge', waiting: 'Verification needed',
+      ready: 'Edge ready in original session', declined: 'Skipped until', restricted: 'Access restricted',
+      thin: 'Incomplete page', policy: 'Local browser rules blocked a request',
+    },
     navRemove: 'Remove',
     navClose: 'Close',
     loading: 'Reading your settings…',
@@ -291,6 +310,8 @@
     reveal: '/api/reveal',
     remove: '/api/remove',
     heartbeat: '/api/heartbeat',
+    research: '/api/research',
+    verification: '/api/verification',
     close: '/api/close',
   });
 
@@ -327,6 +348,7 @@
     busy: false,
     ended: false,
     heartbeat: null,
+    researchTimer: null,
     returnFocus: [],
     pending: Object.create(null),
   };
@@ -540,6 +562,7 @@
     if (app.ended) return;
     app.ended = code;
     window.clearInterval(app.heartbeat);
+    window.clearInterval(app.researchTimer);
     for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
     for (const button of document.querySelectorAll('button')) button.setAttribute('aria-disabled', 'true');
     for (const input of document.querySelectorAll('main input')) input.disabled = true;
@@ -600,6 +623,7 @@
       else button.removeAttribute('aria-current');
     }
     if (id === 'remove') loadRemove().catch(() => {});
+      if (id === 'checks') researchActivity();
     if (focus) {
       const heading = byId('h-' + id);
       if (heading) heading.focus();
@@ -1593,7 +1617,57 @@
     renderLive();
   }
 
+  let researchSnapshot = '';
+  let readingResearch = false;
+  async function researchActivity(automatic = false) {
+    if (readingResearch) return;
+    readingResearch = true;
+    const status = byId('research-status');
+    if (!automatic) status.textContent = TEXT.researchBusy;
+    const list = byId('research-rows');
+    try {
+      const data = await api('GET', ROUTES.research);
+      const snapshot = JSON.stringify(data);
+      if (automatic && (snapshot === researchSnapshot || list.contains(document.activeElement))) return;
+      researchSnapshot = snapshot;
+      clear(list);
+      const waiting = data.rows.filter(row => row.status === 'waiting');
+      status.textContent = data.mode === 'off' ? TEXT.researchOff : data.mode !== 'on' ? TEXT.researchError
+        : waiting.length ? TEXT.researchWaiting + ' (' + waiting.length + '). ' + TEXT.researchIntro
+          : data.rows.length ? TEXT.researchIntro : TEXT.researchEmpty;
+      for (const row of [...waiting, ...data.rows.filter(entry => entry.status !== 'waiting')]) {
+        const label = row.site.slice(5) + ' · ' + row.agent;
+        const time = ['limited', 'declined'].includes(row.status) ? row.until : row.at;
+        const item = el('li', { className: row.status === 'waiting' ? 'row rule-dashed' : 'row rule-solid' },
+          el('strong', { className: 'row-label', text: label }),
+          el('p', { className: 'row-state', text: TEXT.researchStates[row.status] + ' · ' +
+            new Date(time * 1000).toLocaleString() }));
+        if (row.id && row.status === 'waiting') {
+          const actions = el('div', { className: 'row-actions' });
+          for (const [action, title] of [['focus', TEXT.researchFocus], ['skip', TEXT.researchSkip]]) {
+            const button = makeButton(title, async () => {
+              const reply = await api('POST', ROUTES.verification, { id: row.id, action });
+              status.textContent = reply.accepted ? TEXT.researchAccepted : TEXT.researchStale;
+            });
+            button.setAttribute('aria-label', title + ' · ' + label);
+            actions.append(button);
+          }
+          item.append(actions);
+        }
+        list.append(item);
+      }
+    } catch (error) {
+      researchSnapshot = '';
+      clear(list);
+      status.textContent = TEXT.researchError;
+    } finally {
+      readingResearch = false;
+    }
+  }
+
   function renderLive() {
+    clear(byId('research-actions')).append(makeButton(TEXT.researchRefresh, () => researchActivity()));
+    if (app.screen === 'checks') researchActivity();
     const lines = app.checks && Array.isArray(app.checks.live) ? app.checks.live
       : app.state && Array.isArray(app.state.live_checks) ? app.state.live_checks : [];
     clear(byId('live-list')).append(...lines.map((line) => el('li', { text: str(line) })));
@@ -1705,6 +1779,10 @@
     app.heartbeat = window.setInterval(() => {
       if (document.visibilityState === 'visible' && !app.ended) api('POST', ROUTES.heartbeat, {}).catch(() => {});
     }, HEARTBEAT_MS);
+    app.researchTimer = window.setInterval(() => {
+      if (!app.ended && !app.busy && app.screen === 'checks' && document.visibilityState === 'visible'
+          && !byId('research-rows').contains(document.activeElement)) researchActivity(true);
+    }, 10000);
   }
 
   document.addEventListener('DOMContentLoaded', () => { start(); });
