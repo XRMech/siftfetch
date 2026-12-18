@@ -52,7 +52,9 @@ def evidence(tmp_path):
 @pytest.fixture
 def browser():
     with sync_playwright() as playwright:
-        chromium = playwright.chromium.launch()
+        # Edge-only installations can run the same checks without downloading another browser.
+        channel = "msedge" if os.environ.get("SIFTFETCH_TEST_EDGE") == "1" else None
+        chromium = playwright.chromium.launch(channel=channel)
         yield chromium
         chromium.close()
 

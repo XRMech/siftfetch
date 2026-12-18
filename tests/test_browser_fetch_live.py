@@ -269,6 +269,57 @@ def test_worker_requests_are_value_checked_in_the_browser(probe, monkeypatch):
     assert not any(p.startswith("/from-worker") for p in hits)
 
 
+@pytest.mark.parametrize("case", ["widget", "reload", "refused", "limit", "backoff", "closed", "uncleared"])
+def test_document_verification(probe, monkeypatch, case):
+    """Synthetic publisher. Only a fresh success can replace a refusal."""
+    url, port, sink = probe
+    visits, waits = [], []
+
+    def serve(self):
+        self._record()
+        visits.append(self.path)
+        cleared = len(visits) == 2 and case == "reload"
+        refused = {"limit": 429, "backoff": 503}.get(case, 403)
+        self.send_response(200 if cleared or case == "widget" else refused)
+        if case == "backoff":
+            self.send_header("Retry-After", "90")
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        if cleared:
+            self.wfile.write(b"<article>Proof</article>")
+        elif case == "refused":
+            self.wfile.write(b"<article>Denied content</article>")
+        else:
+            self.wfile.write(b"<h1>Are you a robot?</h1><div class='cf-turnstile'>Fixture</div>")
+
+    def owner(page, error, *, seconds):
+        waits.append(seconds)
+        if case == "closed":
+            page.close()
+            raise bf.HumanVerificationIncomplete("closed")
+        if case == "reload":
+            page.reload()
+        else:
+            page.set_content("<article>Proof</article>")
+
+    monkeypatch.setattr(_Recorder, "do_GET", serve)
+    monkeypatch.setattr(bf, "_wait_for_owner", owner)
+    if case == "closed":
+        with pytest.raises(bf.HumanVerificationIncomplete):
+            bf.read_page(url, edge_document=True, owner_check_seconds=30)
+        return
+    result = bf.read_page(url, edge_document=True, owner_check_seconds=30)
+    assert waits == ([] if case in ("refused", "limit", "backoff") else [30])
+    assert visits == ["/probe"] * (2 if case == "reload" else 1)
+    assert not _hits(sink)
+    if case in ("widget", "reload"):
+        assert result.status == 200 and "Proof" in result.html
+    elif case == "backoff":
+        assert result.status == 503 and result.retry_after == "90" and not result.html
+    else:
+        assert result.status == (429 if case == "limit" else 403) and not result.html
+
+
 @pytest.mark.parametrize("kind", ["html", "pdf", "blocked", "redirect"])
 def test_edge_document(probe, monkeypatch, kind):
     url, port, sink = probe

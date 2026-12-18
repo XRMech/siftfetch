@@ -21,6 +21,8 @@ Conftest isolates policy/data and clears alias/switch/download overrides. It den
 The no-token AST guard scans all test modules, including skipped code, for SDK imports and agent launches, resolving assigned command strings and aliases. It is a regression gate, not proof against deliberately obfuscated Python. Review dynamic imports/process construction manually.
 
 ## Real-browser probe
+
+For the optional settings page tests on an Edge-only installation, set `$env:SIFTFETCH_TEST_EDGE='1'` alongside `$env:SIFTFETCH_BROWSER_TESTS='1'`. The Edge document tests use a synthetic loopback publisher and exercise the verification window, interrupted checks and refusals.
 `tests/test_browser_fetch_live.py` launches a real off-screen browser against loopback pages, so it is skipped unless the optional browser dependency is installed and SIFTFETCH_BROWSER_TESTS=1 is set. It never calls models or agents.
 
 ```powershell

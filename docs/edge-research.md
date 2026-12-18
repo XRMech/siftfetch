@@ -1,10 +1,16 @@
 ---
 topic: edge-research
 status: verified
-last-updated: 2026-12-10
+last-updated: 2026-12-18
 ---
 
 # Edge and collaborative research
+
+## Attended document checks
+
+Library readers can opt in with `browser_fetch.read_page(url, edge_document=True, owner_check_seconds=30)`. The default is zero. When an interactive verification control gates the document, SiftFetch reveals the temporary Edge window. Complete the check in that window or close it to skip. The caller must allow time for navigation and the wait. No browser profile or credentials are transferred to subsequent jobs.
+
+Only the exact URL with status 200 can return content. One same-URL reload is permitted during the owner's check. A 403 or 503 HTML response can present a control but cannot supply the returned article. A refusal with Retry-After or an HTTP 429 never opens a verification wait. Existing network policy applies throughout. This synchronous path is separate from the shared research dashboard.
 
 ## Collaborative public research
 

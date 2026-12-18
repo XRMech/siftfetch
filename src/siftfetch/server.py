@@ -151,7 +151,8 @@ async def fetch_page_views(url: str, views: list[_PageView] | None = None,
     standard 30,000-character presentation limit, with labels and provenance.
     Call-only pages yield the available first read or its size. Each call
     ends the flow; captures cannot be passed to another tool call.
-    One call uses at most one initial page read. A research group can
+    One call uses at most one initial page read, paced across agent sessions on this machine.
+    A research group can
     reuse eligible public HTML without spending another request.
     """
     selected = ["auto"] if views is None else views

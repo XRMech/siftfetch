@@ -114,27 +114,39 @@ class BrowserPage:
     blocked_dependencies: tuple[str, ...] = ()
 
 
-def _edge_document(page, url):
+def _edge_document(page, url, *, assisted=False, owner_waiting=lambda: False):
     """Observe the main response inside Edge. Never refetch or follow a redirect."""
     session = page.context.new_cdp_session(page)
     frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
     result = {}
+    reloaded = False
 
     def inspect(event):
+        nonlocal reloaded
         token = {"requestId": event["requestId"]}
         if event.get("frameId") != frame:
             session.send("Fetch.continueRequest", token)
             return
         try:
-            if event["request"]["url"] != url.split("#", 1)[0] or result:
+            if event["request"]["url"] != url.split("#", 1)[0] or (result and (
+                    not assisted or reloaded or not owner_waiting() or result.get("error"))):
                 result["error"] = "unexpected document navigation"
                 return
+            if result:
+                # One same-URL response after an attended check. Grade its status afresh.
+                reloaded = True
+                result.clear()
             status = event.get("responseStatusCode")
             headers = {h["name"].lower(): h["value"] for h in event.get("responseHeaders", [])}
             result.update(status=status, retry_after=headers.get("retry-after"))
-            if status != 200:
-                return
             mime = headers.get("content-type", "").split(";")[0].strip().lower()
+            if status != 200:
+                if (assisted and not reloaded and status in (403, 503) and "retry-after" not in headers
+                        and mime in ("text/html", "application/xhtml+xml")):
+                    # Permit rendering a verification control, never return this body.
+                    result["check_only"] = True
+                    session.send("Fetch.continueRequest", token)
+                return
             if mime in ("text/html", "application/xhtml+xml"):
                 session.send("Fetch.continueRequest", token)
                 return
@@ -162,7 +174,8 @@ def _edge_document(page, url):
         except Exception:
             result["error"] = "document read failed"
         finally:
-            if result.get("error") or result.get("pdf") or result.get("status") != 200:
+            if result.get("error") or result.get("pdf") or (
+                    result.get("status") != 200 and not result.get("check_only")):
                 session.send("Fetch.failRequest", dict(token, errorReason="Aborted"))
 
     session.on("Fetch.requestPaused", inspect)
@@ -215,7 +228,7 @@ def _research_profile():
 
 
 def read_page(url: str, window: str | None = None, *, human_search_query: str | None = None,
-              edge_document: bool = False) -> BrowserPage:
+              edge_document: bool = False, owner_check_seconds: int = 0) -> BrowserPage:
     """Load ``url`` in a real browser and return its HTML once past any challenge.
 
     ``window`` overrides the owner's default for this read: an agent passes
@@ -224,13 +237,17 @@ def read_page(url: str, window: str | None = None, *, human_search_query: str | 
     owner was using, because Windows does not let a background process take
     the foreground.
 
+    For Edge documents, a positive owner_check_seconds reveals the fresh window
+    on an interactive check. Refused bodies are never returned.
+
     Raises:
         EgressDenied: the policy denied the page itself.
         BrowserFetchUnavailable: reads are off or rate-limited, Playwright is
             missing, or the browser failed to start or load the page.
         pacing.PaceLimited: the shared request pace stayed full past its wait bound.
     """
-    return browse(url, window, human_search_query=human_search_query, edge_document=edge_document)
+    return browse(url, window, human_search_query=human_search_query, edge_document=edge_document,
+                  owner_check_seconds=owner_check_seconds)
 
 
 def check_read(url: str) -> None:
@@ -250,7 +267,8 @@ def check_read(url: str) -> None:
 
 
 def browse(url: str, window: str | None = None, *, human_search_query: str | None = None,
-           edge_document: bool = False, handoff=None, research_session: str | None = None) -> BrowserPage:
+           edge_document: bool = False, handoff=None, research_session: str | None = None,
+           owner_check_seconds: int = 0) -> BrowserPage:
     """``read_page``, plus the owner handoff ``wall_handoff`` drives.
 
     With ``handoff``, the window is visible, and a challenge that does not clear by itself
@@ -277,6 +295,9 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
         if profile is None:
             raise BrowserFetchUnavailable("Set up the dedicated Edge research profile before reading with it.")
         window = "visible"
+    if (type(owner_check_seconds) is not int or not 0 <= owner_check_seconds <= HUMAN_WAIT_S
+            or (owner_check_seconds and not edge_document)):
+        raise ValueError("invalid Edge document verification wait")
     if edge_document and (settings["browser"] != "msedge" or human_search_query is not None):
         raise BrowserFetchUnavailable("document mode requires Edge")
     if handoff is not None and (edge_document or human_search_query is not None):
@@ -292,8 +313,9 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
         raise BrowserFetchUnavailable("playwright is not installed") from exc
 
     interactive = human_search_query is not None
-    visible_read = (not interactive and not edge_document and not research and handoff is None
-                    and (window or settings["window"]) == "visible")
+    visible_read = bool(owner_check_seconds) or (
+        not interactive and not edge_document and not research and handoff is None
+        and (window or settings["window"]) == "visible")
     if interactive:
         from urllib.parse import urlencode
         expected = "https://html.duckduckgo.com/html/?" + urlencode({"q": human_search_query})
@@ -304,9 +326,6 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
 
     def gate(route) -> None:
         request = route.request
-        if edge_document and request.is_navigation_request() and request.url != url.split("#", 1)[0]:
-            route.abort("blockedbyclient")
-            return
         # While the owner works a handed-off bot check, its puzzle images and answers must reach
         # the provider. Each request is still value-checked below.
         owner_check = waiting_for_human and handoff is not None
@@ -317,6 +336,10 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
             and (challenge_target.netloc == "challenges.cloudflare.com"
                  or challenge_target.netloc == urlsplit(url).netloc)
         )
+        if edge_document and request.is_navigation_request() and request.url != url.split("#", 1)[0]:
+            if not (owner_check_seconds and cloudflare_check and request.frame != page.main_frame):
+                route.abort("blockedbyclient")
+                return
         if research:
             target = urlsplit(request.url)
             if ((target.scheme, target.hostname, target.port or 443) != origin
@@ -345,7 +368,8 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                             and challenge_target.netloc == urlsplit(url).netloc
                             and request.header_value("sec-fetch-user") == "?1")
         if (request.method.upper() not in _READ_METHODS and not human_submit and not owner_check
-                and not (cloudflare_check and request.method.upper() == "POST")):
+                and not (cloudflare_check and (not edge_document or waiting_for_human)
+                         and request.method.upper() == "POST")):
             blocked_dependencies.add("outside read-only request methods")
             route.abort("blockedbyclient")
             return
@@ -400,7 +424,8 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                         if old_page != page:
                             old_page.close()
                     proxy.enable_research_origin()
-                document = _edge_document(page, url) if edge_document else {}
+                document = _edge_document(page, url, assisted=bool(owner_check_seconds),
+                                          owner_waiting=lambda: waiting_for_human) if edge_document else {}
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT_MS)
                 except PlaywrightError:
@@ -410,7 +435,8 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                 if edge_document:
                     if document.get("error") or not document.get("status"):
                         raise BrowserFetchUnavailable("unverified document")
-                    if document.get("pdf") or document["status"] != 200:
+                    main_status = document["status"]
+                    if document.get("pdf") or (main_status != 200 and not document.get("check_only")):
                         return BrowserPage(url, "", "", False, **document)
 
                 def settle_handoff():
@@ -441,12 +467,17 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                             if handoff is not None:
                                 handoff.waiting()
                                 _wait_for_owner(page, PlaywrightError, handoff)
+                            elif owner_check_seconds:
+                                _show_document_check(page)
+                                _wait_for_owner(page, PlaywrightError, seconds=owner_check_seconds)
                             else:
                                 _wait_for_owner(page, PlaywrightError)
                         except PlaywrightError as exc:
                             raise HumanVerificationIncomplete("human verification interrupted") from exc
                         finally:
                             waiting_for_human = False
+                    elif document.get("check_only"):
+                        return
                     elif main_status == 429:
                         raise AccessRestricted("HTTP 429. Site rate limit reached. Wait before retrying.")
                     elif main_status in (403, 503):
@@ -483,6 +514,9 @@ def browse(url: str, window: str | None = None, *, human_search_query: str | Non
                         raise BrowserFetchUnavailable("search result query was not verified")
                 if edge_document and (document.get("error") or page.url != url):
                     raise BrowserFetchUnavailable("unexpected document navigation")
+                if edge_document and document.get("status") != 200:
+                    return BrowserPage(url, "", "", False, status=document.get("status"),
+                                       retry_after=document.get("retry_after"))
                 if research and egress_policy._origin_of(page.url) != egress_policy._origin_of(url):
                     raise BrowserFetchUnavailable("The research page left the selected origin.")
                 result = _capture(page, document, PlaywrightError)
@@ -540,9 +574,21 @@ def _walled(page, playwright_error) -> bool:
         return True  # mid-navigation: the check is still going on
 
 
-def _wait_for_owner(page, playwright_error, handoff=None) -> None:
+def _show_document_check(page):
+    """Reveal just this temporary Edge window, including when reads start offscreen."""
+    session = page.context.new_cdp_session(page)
+    try:
+        window = session.send("Browser.getWindowForTarget")["windowId"]
+        session.send("Browser.setWindowBounds", {"windowId": window, "bounds": {"windowState": "normal"}})
+        session.send("Browser.setWindowBounds", {"windowId": window, "bounds": {"left": 40, "top": 40}})
+        page.bring_to_front()
+    finally:
+        session.detach()
+
+
+def _wait_for_owner(page, playwright_error, handoff=None, *, seconds=None) -> None:
     """Hold the window open until the owner clears the check, the window closes or time runs out."""
-    deadline = time.monotonic() + HUMAN_WAIT_S
+    deadline = time.monotonic() + (HUMAN_WAIT_S if seconds is None else seconds)
     while time.monotonic() < deadline:
         if getattr(handoff, "ticket", None):
             from siftfetch import collaboration
